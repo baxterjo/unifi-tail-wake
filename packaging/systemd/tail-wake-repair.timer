@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodically reconcile Tail Wake and check the configured release channel
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=24h
+Unit=tail-wake-repair.service
+
+[Install]
+WantedBy=timers.target

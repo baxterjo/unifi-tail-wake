@@ -1,0 +1,158 @@
+#!/bin/bash
+# shellcheck disable=SC2034,SC2015
+# Sourced by the stable, root-owned gateway helpers.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 077
+ROOT=/data/tail-wake
+STATE=$ROOT/state
+UNITS=/etc/systemd/system
+MAIN=tail-wake.service
+REPAIR=tail-wake-repair.service
+TIMER=tail-wake-repair.timer
+TARGET=aarch64-unknown-linux-gnu
+REPO=https://github.com/baxterjo/unifi-tail-wake/releases/download
+VERSION_RE='v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'
+IDENT=tail-wake
+PORT=8443
+PROXY=http://127.0.0.1:8787
+
+# Print a diagnostic ($*) to stderr and return failure.
+err() { printf 'tail-wake: %s\n' "$*" >&2; return 1; }
+# Print an informational message ($*) to stderr.
+note() { printf 'tail-wake: %s\n' "$*" >&2; }
+# Check that $1 is a canonical, bounded release tag.
+version_ok() { [[ $1 =~ ^$VERSION_RE$ ]]; }
+# Return success if release tag $1 is strictly newer than $2.
+newer() {
+    local a b i
+    IFS=. read -ra a <<< "${1#v}"
+    IFS=. read -ra b <<< "${2#v}"
+    for i in 0 1 2; do
+        (( a[i] == b[i] )) || { (( a[i] > b[i] )); return; }
+    done
+    return 1
+}
+# Refuse to proceed unless the effective user is root.
+root_only() { [[ $EUID == 0 ]] || err 'run as root'; }
+# Check that every command named in "$@" is available.
+need() {
+    local name
+    for name; do command -v "$name" >/dev/null || { err "missing prerequisite: $name"; return 1; }; done
+}
+# Run systemctl with arguments "$@" and a bounded timeout.
+ctl() { timeout 12 systemctl "$@"; }
+# Check that the local liveness endpoint returns HTTP 204.
+health() {
+    local result
+    result=$(curl -q -fsS --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' "$PROXY/healthz") && [[ $result == 204 ]]
+}
+# Try "$@" after the attempt count in $1 until it succeeds.
+wait_for() {
+    local attempts=$1 i
+    shift
+    for ((i=0; i<attempts; ++i)); do
+        if "$@"; then return 0; fi
+        if ((i+1<attempts)); then sleep 1; fi
+    done
+    return 1
+}
+# Check platform, required tools, and the service manager.
+preflight() {
+    local opts mode
+    need timeout uname getconf findmnt stat install mktemp flock mv ln readlink cp rm find chmod chown cmp \
+        diff awk mkdir rmdir sleep id nologin journalctl systemctl systemd-analyze \
+        getent groupadd useradd userdel groupdel runuser jq tailscale curl ss ip || return 1
+    [[ $(uname -m) == aarch64 && $(getconf GNU_LIBC_VERSION) == 'glibc '* ]] || { err 'requires Linux aarch64 with glibc'; return 1; }
+    opts=$(findmnt -n -T /data -o OPTIONS) || return 1
+    [[ ,$opts, != *,noexec,* && ,$opts, != *,ro,* ]] || { err '/data must be writable and executable'; return 1; }
+    mode=$(stat -c %a /data) || return 1
+    [[ $mode =~ ^[0-7]{3,4}$ && $(stat -c %u /data) == 0 && ! -L /data && -d /data ]] && (( (8#$mode & 022) == 0 )) || { err '/data must be root-owned and not group/other-writable'; return 1; }
+    ctl show -p Version --value >/dev/null || { err 'systemd unavailable'; return 1; }
+}
+# Check the tools needed to authenticate and unpack channel releases.
+channel_tools() { need openssl sha256sum tar awk sort uniq grep; }
+# Atomically copy source $3 to destination $1 with mode $2.
+atomic_file() {
+    local dst=$1 mode=$2 tmp
+    tmp=$(mktemp "${dst%/*}/.tail-wake.XXXXXXXX") || return 1
+    if ! { chmod "$mode" "$tmp" && cp -- "$3" "$tmp" && mv -fT -- "$tmp" "$dst"; }; then rm -f -- "$tmp"; return 1; fi
+}
+# Atomically write arguments after $1 as lines in state file $1.
+write_state() {
+    local dst=$1 tmp
+    shift
+    tmp=$(mktemp "$STATE/.state.XXXXXXXX") || return 1
+    if ! { printf '%s\n' "$@" > "$tmp" && mv -fT -- "$tmp" "$dst"; }; then rm -f -- "$tmp"; return 1; fi
+}
+# Set pointer $1 to release $2, or remove it if $2 is empty.
+link_version() {
+    local name=$1 version=$2 tmp
+    if [[ -z $version ]]; then rm -f -- "$ROOT/$name"; return; fi
+    version_ok "$version" || return 1
+    tmp=$(mktemp -d "$ROOT/.link.XXXXXXXX") || return 1
+    if ! { ln -s "releases/$version" "$tmp/link" && mv -fT -- "$tmp/link" "$ROOT/$name"; }; then rm -rf -- "$tmp"; return 1; fi
+    rmdir -- "$tmp"
+}
+# Read the version named by pointer $1, rejecting unexpected paths.
+pointer() {
+    local value
+    if [[ ! -e $ROOT/$1 && ! -L $ROOT/$1 ]]; then return 0; fi
+    value=$(readlink -- "$ROOT/$1") || return 1
+    [[ $value == releases/* && -d $ROOT/$value && ! -L $ROOT/$value ]] && version_ok "${value#releases/}" || return 1
+    printf '%s\n' "${value#releases/}"
+}
+# Check the service account against its recorded UID and GID.
+identity() {
+    local uid gid p g
+    [[ -f $STATE/identity ]] || return 1
+    read -r uid gid < "$STATE/identity" || return 1
+    p=$(getent passwd "$IDENT") && g=$(getent group "$IDENT") || return 1
+    [[ $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[1-9][0-9]*$ && $p == "$IDENT":*:"$uid:$gid:Tail Wake:/nonexistent:"*/nologin && $g == "$IDENT":*:"$gid:" && $(id -G "$IDENT") == "$gid" ]]
+}
+# List TCP listeners whose local port is $1.
+listener_port() { timeout 3 ss -H -ltn "sport = :$1"; }
+# Check that the only listener on the backend port binds IPv4 loopback.
+loopback_only() {
+    local sockets
+    sockets=$(listener_port 8787) &&
+        awk 'NR!=1 || $4!="127.0.0.1:8787" {bad=1} END {exit (NR!=1 || bad)}' <<< "$sockets"
+}
+# Return the gateway's HTTPS name when Tailscale is ready.
+tailscale_domain() {
+    local status
+    status=$(timeout 2 tailscale status --json) || return 1
+    jq -er '
+        (.Self.DNSName | ascii_downcase | sub("\\.$"; "")) as $dns
+        | select(.BackendState == "Running" and .Self.Online == true and .CurrentTailnet.MagicDNSEnabled == true)
+        | select($dns | test("^[a-z0-9-]+(\\.[a-z0-9-]+)+$"))
+        | select(any(.CertDomains[]?; ascii_downcase | sub("\\.$"; "") == $dns)) | $dns
+    ' <<< "$status"
+}
+# Classify port ownership as absent, owned, or conflict for optional DNS name $1.
+# Optional $2 checks a just-created mapping before recording its ownership.
+serve_state() {
+    local owner=${2:-} json dns=${1:-} state
+    if [[ -f $STATE/serve-owner ]]; then
+        read -r owner < "$STATE/serve-owner" || return 1
+        [[ $owner =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+:8443$ ]] || return 1
+        if [[ -n $dns && $owner != "$dns:$PORT" ]]; then printf 'conflict\n'; return; fi
+    fi
+    json=$(timeout 3 tailscale serve status --json) || return 1
+    state=$(jq -er --arg port "$PORT" --arg hp "$owner" --arg proxy "$PROXY" '
+        def on_port: endswith(":" + $port);
+        def at_port($obj): ($obj // {} | keys | any(on_port));
+        def uses_port:
+            ((.TCP // {}) | has($port)) or at_port(.Web) or at_port(.AllowFunnel);
+        if . == null then "absent"
+        elif type != "object" then error("invalid Serve status")
+        elif (keys_unsorted - ["TCP","Web","AllowFunnel","Foreground","Services"] | length) > 0 then "conflict"
+        elif any((.Foreground // {})[], (.Services // {})[]; uses_port) then "conflict"
+        elif at_port(.AllowFunnel) then "conflict"
+        elif (uses_port | not) then "absent"
+        elif ($hp != "" and .TCP[$port] == {HTTPS:true}
+              and (.Web | with_entries(select(.key | on_port))) == {($hp): {Handlers: {"/": {Proxy:$proxy}}}})
+        then "owned" else "conflict" end
+    ' <<< "$json") || return 1
+    printf '%s\n' "$state"
+}

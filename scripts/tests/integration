@@ -1,0 +1,246 @@
+#!/bin/bash
+# Usage: scripts/tests/integration [actual-release.tar.gz], as root in a disposable
+# ARM64 Debian Docker container (run with --network none after installing tools).
+set -euo pipefail
+export LC_ALL=C
+[[ $EUID == 0 && $(uname -m) == aarch64 && ( -f /.dockerenv || -f /run/.containerenv ) ]] || {
+    printf 'Run only in a disposable ARM64 Linux container as root.\n' >&2; exit 2;
+}
+[[ $# -le 1 ]] || exit 2
+repo=$(cd -- "${BASH_SOURCE[0]%/*}/../.." && pwd)
+m=/mock-tail-wake
+root=/data/tail-wake
+units=/etc/systemd/system
+target=aarch64-unknown-linux-gnu
+hp=gateway.test.ts.net:8443
+[[ ! -e $m && ! -e $root && ! -e $units/tail-wake.service && ! -e $units/tail-wake-repair.service ]]
+if command -v tailscale >/dev/null; then printf 'Refusing to replace an existing Tailscale executable.\n' >&2; exit 2; fi
+mkdir -p "$m/repo/stable" "$m/bundles" "$units/multi-user.target.wants" "$units/timers.target.wants" /data
+for tool in systemctl systemd-analyze tailscale curl ss ip journalctl readlink; do
+    install -m 0755 "$repo/scripts/tests/mock" "/usr/local/bin/$tool"
+done
+printf '%s\n' '{"BackendState":"Running","Self":{"DNSName":"gateway.test.ts.net.","Online":true},"CurrentTailnet":{"MagicDNSEnabled":true},"CertDomains":["gateway.test.ts.net"]}' > "$m/tailscale.json"
+printf '%s\n' '{"TCP":{"443":{"HTTPS":true}},"Web":{"gateway.test.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}}}' > "$m/unrelated.json"
+cp "$m/unrelated.json" "$m/serve.json"
+touch "$m/serve-writes" "$m/requests" "$m/restarts"
+
+# Print the supplied failure message ($*) and stop the test.
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# Require the command after $1 to fail with diagnostic substring $1.
+reject() {
+    local expected=$1; shift
+    if "$@" > "$m/rejected" 2>&1; then fail "unexpected success: $*"; fi
+    grep -F -- "$expected" "$m/rejected" >/dev/null || { /bin/cat "$m/rejected"; fail "missing error: $expected"; }
+}
+# Assert that release tag $1 is selected on disk.
+selected() { [[ $(readlink "$root/current") == "releases/$1" ]] || fail "expected $1 selected"; }
+# Assert that the number of Serve mutations is $1.
+no_serve_changes() { [[ $(wc -l < "$m/serve-writes") == "$1" ]] || fail 'unexpected Serve write'; }
+# Write a stub daemon to $1 that reports release version $2.
+mkbinary() {
+    # shellcheck disable=SC2016
+    printf '%s\n' '#!/bin/bash' 'set -eu' \
+        "if [[ \$* == --version ]]; then printf '%s\\n' 'tail-wake ${2#v}'; exit; fi" \
+        '[[ $# == 3 && $1 == --config && -s $2 && -r $2 && $3 == --check-config && $EUID != 0 ]]' > "$1"
+    chmod 0755 "$1"
+}
+# Build the fixture archive stem for release tag $1.
+name() { printf 'tail-wake-%s-%s' "$1" "$target"; }
+if [[ $# == 1 ]]; then
+    archive=$1
+    top=${archive##*/}; top=${top%.tar.gz}
+    tar -xzf "$archive" -C "$m/bundles"
+    initial=$m/bundles/$top
+    [[ $top =~ ^tail-wake-(v[0-9]+\.[0-9]+\.[0-9]+)-aarch64-unknown-linux-gnu$ ]] || fail 'unexpected release archive name'
+    a=${BASH_REMATCH[1]}
+else
+    printf 'No actual archive supplied; testing with a synthetic executable.\n'
+    a=v1.2.3
+    initial=$m/bundles/$(name "$a")
+    mkdir -p "$initial/scripts" "$initial/packaging" "$initial/examples"
+    cp "$repo"/{install.sh,manage.sh} "$initial/"
+    cp "$repo"/scripts/{lib,releases,serve} "$initial/scripts/"
+    cp -R "$repo/packaging/systemd" "$initial/packaging/"
+    printf 'Synthetic release for installer tests\n' > "$initial/README.md"
+    printf '# Mock config\n' > "$initial/examples/hosts.toml"
+    mkbinary "$initial/tail-wake" "$a"
+fi
+[[ -f $initial/README.md && -f $initial/examples/hosts.toml && -x $initial/tail-wake ]]
+IFS=. read -r major minor patch <<< "${a#v}"
+b=v$major.$minor.$((patch + 1))
+c=v$major.$minor.$((patch + 2))
+d=v$major.$minor.$((patch + 3))
+e=v$major.$minor.$((patch + 4))
+cp "$initial/examples/hosts.toml" "$m/config"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$m/key.pem" 2>/dev/null
+openssl pkey -in "$m/key.pem" -pubout -out "$m/public.pem"
+# Sign the fixture channel manifest with the ephemeral test key.
+sign() { openssl dgst -sha256 -sign "$m/key.pem" -out "$m/repo/stable/channel-stable.txt.sig" "$m/repo/stable/channel-stable.txt"; }
+# Publish a signed fixture manifest for release tag $1.
+manifest() {
+    local asset hash
+    asset=$m/repo/$1/$(name "$1").tar.gz
+    read -r hash _ < <(sha256sum "$asset")
+    printf 'version=%s\ntarget=%s\nsha256=%s\n' "$1" "$target" "$hash" > "$m/repo/stable/channel-stable.txt"
+    sign
+}
+# Package a fixture replacement archive for release tag $1.
+make_release() {
+    local top dir
+    top=$(name "$1"); dir=$m/bundles/$top
+    mkdir -p "$m/repo/$1"
+    cp -R "$initial" "$dir"
+    mkbinary "$dir/tail-wake" "$1"
+    tar -czf "$m/repo/$1/$top.tar.gz" -C "$m/bundles" "$top"
+}
+make_release "$b"
+make_release "$c"
+make_release "$d"
+make_release "$e"
+
+"$initial/manage.sh" check --route 192.0.2.255
+reject 'no directly attached broadcast route' "$initial/manage.sh" check --route 198.51.100.255
+install_pin=("$initial/install.sh" --version "$a" --config "$m/config" --confirm-tailnet-policy)
+# Even an exact mapping is foreign until we create and record it. Also refuse
+# foreground use, Funnel rules, a foreign kernel listener, and unit drop-ins.
+jq --arg hp "$hp" '.TCP["8443"]={HTTPS:true} | .Web[$hp]={Handlers:{"/":{Proxy:"http://127.0.0.1:8787"}}}' "$m/unrelated.json" > "$m/serve.json"
+reject 'foreign or ambiguous' "${install_pin[@]}"
+jq --arg hp "$hp" '.AllowFunnel[$hp]=true' "$m/unrelated.json" > "$m/serve.json"
+reject 'foreign or ambiguous' "${install_pin[@]}"
+jq '.Foreground.session.TCP["8443"]={HTTPS:true}' "$m/unrelated.json" > "$m/serve.json"
+reject 'foreign or ambiguous' "${install_pin[@]}"
+cp "$m/unrelated.json" "$m/serve.json"
+touch "$m/foreign-8443"; reject 'kernel listener already' "${install_pin[@]}"; rm "$m/foreign-8443"
+touch "$m/foreign-loopback"; reject 'listener already' "${install_pin[@]}"; rm "$m/foreign-loopback"
+touch "$m/dropin"; reject 'foreign unit fragment or drop-ins' "${install_pin[@]}"; rm "$m/dropin"
+no_serve_changes 0
+
+"$repo/install.sh" --bundle "$initial" --version "$a" --config "$m/config" \
+    --confirm-tailnet-policy --test-release-base "file://$m/repo"
+"${install_pin[@]}"
+selected "$a"; no_serve_changes 1
+[[ $(<"$root/state/policy") == "pin:$a" && $(wc -l < "$m/restarts") == 1 ]]
+"$initial/manage.sh" check
+"$initial/manage.sh" status > "$m/status"
+grep -F 'Serve :8443: owned' "$m/status"
+grep -F "Running version: $a" "$m/status"
+runuser -u tail-wake -- test ! -w "$root/hosts.toml"
+runuser -u tail-wake -- test ! -r "$root/manage.sh"
+
+# Firmware loss: only a surviving repair unit/bootstrap is needed to restore the main unit.
+rm "$units/tail-wake.service" "$m/active"
+cp "$m/unrelated.json" "$m/serve.json"
+"$root/manage.sh" on-boot
+[[ ! -s $m/requests && -L $units/timers.target.wants/tail-wake-repair.timer ]]
+no_serve_changes 2
+selected "$a"
+rm "$units/tail-wake.service" "$units/tail-wake-repair.service"
+service_uid=$(id -u tail-wake)
+service_gid=$(id -g tail-wake)
+userdel tail-wake
+if getent group tail-wake >/dev/null; then groupdel tail-wake; fi
+"$initial/manage.sh" repair
+[[ -f $units/tail-wake.service && -f $units/tail-wake-repair.service ]]
+[[ $(id -u tail-wake) == "$service_uid" && $(id -g tail-wake) == "$service_gid" ]]
+
+# Uninstall without purge and then opt into the signed channel on reinstall.
+"$initial/manage.sh" uninstall
+[[ ! -f $m/active && ! -e $units/tail-wake.service && ! -e $units/tail-wake-repair.service && ! -e $units/tail-wake-repair.timer && -f $root/hosts.toml ]]
+if getent passwd tail-wake >/dev/null; then fail 'dedicated user not removed'; fi
+cmp <(jq -S . "$m/unrelated.json") <(jq -S . "$m/serve.json")
+"$initial/install.sh" --channel stable --trust-key "$m/public.pem" --confirm-tailnet-policy
+selected "$a"
+[[ $(<"$root/state/policy") == channel:stable ]]
+cp "$root/manage.sh" "$m/bootstrap.before"
+# No manifest yet: scheduled maintenance keeps the current release.
+"$root/manage.sh" on-boot
+selected "$a"
+
+manifest "$b"
+printf 'tampered\n' >> "$m/repo/stable/channel-stable.txt"
+reject 'invalid channel signature' "$root/manage.sh" update --channel stable
+selected "$a"
+manifest "$b"
+printf '\n' >> "$m/repo/stable/channel-stable.txt"
+sign
+reject 'invalid channel manifest format' "$initial/manage.sh" update --channel stable
+manifest "$b"
+asset=$m/repo/$b/$(name "$b").tar.gz
+cp "$asset" "$m/good.tar.gz"
+printf 'tampered archive' > "$asset"
+reject 'SHA256 mismatch' "$initial/manage.sh" update --channel stable
+selected "$a"
+cp "$m/good.tar.gz" "$asset"
+reject 'blocked after a failed attempt' "$initial/manage.sh" update --channel stable
+"$initial/manage.sh" update --channel stable --clear-failed
+selected "$b"
+cmp "$m/bootstrap.before" "$root/manage.sh"
+[[ $(readlink "$root/previous") == "releases/$a" ]]
+requests=$(grep -c '\.tar\.gz$' "$m/requests")
+"$root/manage.sh" on-boot
+[[ $(grep -c '\.tar\.gz$' "$m/requests") == "$requests" ]]
+
+# A valid newer artifact containing a symlink must be refused before staging.
+asset=$m/repo/$c/$(name "$c").tar.gz
+mv "$asset" "$m/c-good.tar.gz"
+ln -s /etc/passwd "$m/bundles/$(name "$c")/examples/link"
+tar -czf "$asset" -C "$m/bundles" "$(name "$c")"
+manifest "$c"
+reject 'unsafe release archive members' "$initial/manage.sh" update --channel stable
+[[ ! -e $root/releases/$c ]]; selected "$b"
+rm "$m/bundles/$(name "$c")/examples/link"
+mv "$m/c-good.tar.gz" "$asset"
+manifest "$c"
+reject 'equivocated channel manifest' "$initial/manage.sh" update --channel stable --clear-failed
+selected "$b"
+
+# Startup failure followed by automatic recovery. The failed digest is not fetched again.
+printf '\n# config before failed startup\n' >> "$root/hosts.toml"
+cp "$root/hosts.toml" "$m/b-config"
+printf 'releases/%s\n' "$d" > "$m/fail-start"
+manifest "$d"
+reject 'activation failed' "$initial/manage.sh" update --channel stable
+selected "$b"; cmp "$m/b-config" "$root/hosts.toml"
+[[ ! -d $root/state/transaction && -f $m/active ]]
+requests=$(grep -c '\.tar\.gz$' "$m/requests")
+"$root/manage.sh" on-boot
+[[ $(grep -c '\.tar\.gz$' "$m/requests") == "$requests" ]]
+manifest "$b"
+reject 'stale or equivocated channel manifest' "$initial/manage.sh" update --channel stable
+selected "$b"
+
+# Explicit rollback reads no artifacts, restores the previous config, and repins.
+"$initial/manage.sh" rollback
+selected "$a"; cmp "$m/config" "$root/hosts.toml"
+[[ $(<"$root/state/policy") == "pin:$a" ]]
+rm "$m/fail-start"
+requests=$(wc -l < "$m/requests")
+"$root/manage.sh" on-boot
+[[ $(wc -l < "$m/requests") == "$requests" ]]
+"$m/bundles/$(name "$b")/manage.sh" update --version "$b"
+selected "$b"; [[ $(<"$root/state/policy") == "pin:$b" ]]
+
+# Explicitly re-enable the channel, then have the queued boot worker adopt
+# a newer release and confirm that another offline rollback repins.
+reject 'stale or equivocated channel manifest' "$root/manage.sh" update --channel stable
+manifest "$e"
+"$root/manage.sh" on-boot
+selected "$e"
+"$initial/manage.sh" rollback
+selected "$b"; [[ $(<"$root/state/policy") == "pin:$b" ]]
+
+cp "$m/serve.json" "$m/private.json"
+jq --arg hp "$hp" '.Web[$hp].Handlers["/foreign"]={Text:"must keep"}' "$m/private.json" > "$m/serve.json"
+writes=$(wc -l < "$m/serve-writes")
+restarts=$(wc -l < "$m/restarts")
+reject 'foreign or ambiguous Serve/Funnel mapping' "$initial/manage.sh" check
+reject 'foreign or ambiguous Serve/Funnel mapping' "$m/bundles/$(name "$b")/manage.sh" update --version "$b"
+reject 'foreign Serve/Funnel mapping' "$initial/manage.sh" uninstall
+[[ $(wc -l < "$m/restarts") == "$restarts" ]]
+no_serve_changes "$writes"
+cp "$m/private.json" "$m/serve.json"
+"$initial/manage.sh" uninstall --purge
+[[ ! -e $root && ! -e $units/tail-wake.service && ! -e $units/tail-wake-repair.service && ! -e $units/tail-wake-repair.timer && ! -f $m/active ]]
+if getent passwd tail-wake >/dev/null; then fail 'dedicated user not removed'; fi
+cmp <(jq -S . "$m/unrelated.json") <(jq -S . "$m/serve.json")
+printf 'Gateway operations integration test passed.\n'

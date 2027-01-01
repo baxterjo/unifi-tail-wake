@@ -1,0 +1,90 @@
+#!/bin/bash
+set -euo pipefail
+# Installed under command names only in a disposable test container.
+m=/mock-tail-wake
+root=/data/tail-wake
+units=/etc/systemd/system
+hp=gateway.test.ts.net:8443
+proxy=http://127.0.0.1:8787
+case ${0##*/} in
+    systemctl)
+        op=$1; shift
+        unit=${*: -1}
+        wants=multi-user.target.wants
+        if [[ $unit == *.timer ]]; then wants=timers.target.wants; fi
+        case $op in
+            show)
+                case $* in
+                    '-p Version --value') printf '252\n' ;;
+                    '-p FragmentPath --value '*) unit=${*: -1}; if [[ -e $units/$unit ]]; then printf '%s\n' "$units/$unit"; fi ;;
+                    '-p DropInPaths --value '*) if [[ -f $m/dropin ]]; then printf '%s\n' /etc/systemd/system/tail-wake.service.d/foreign.conf; fi ;;
+                    '-p MainPID --value '*) if [[ -f $m/active ]]; then printf '4242\n'; else printf '0\n'; fi ;;
+                    *) printf 'Mock service manager\n' ;;
+                esac ;;
+            is-enabled) if [[ -L $units/$wants/$unit ]]; then printf 'enabled\n'; else printf 'disabled\n'; exit 1; fi ;;
+            is-active) if [[ $unit == *.timer ]]; then [[ -f $m/timer ]]; else [[ -f $m/active ]]; fi ;;
+            enable) ln -sfn "$units/$unit" "$units/$wants/$unit" ;;
+            disable) rm -f -- "$units/$wants/$unit" ;;
+            start) [[ $unit == tail-wake-repair.timer ]]; touch "$m/timer" ;;
+            restart)
+                [[ $* == tail-wake.service ]]
+                rm -f "$m/active"
+                readlink "$root/current" >> "$m/restarts"
+                if [[ -f $m/fail-start && $(<"$m/fail-start") == "$(readlink "$root/current")" ]]; then exit 1; fi
+                printf '%s/%s/tail-wake\n' "$root" "$(readlink "$root/current")" > "$m/active"
+                if ! "$root/bootstrap/serve" start; then rm -f "$m/active"; exit 1; fi ;;
+            stop)
+                if [[ $unit == tail-wake.service ]]; then rm -f "$m/active"; fi
+                if [[ $unit == tail-wake-repair.timer ]]; then rm -f "$m/timer"; fi ;;
+            daemon-reload|reset-failed) : ;;
+            *) printf 'unexpected systemctl: %s %s\n' "$op" "$*" >&2; exit 97 ;;
+        esac ;;
+    systemd-analyze)
+        if [[ -x /usr/bin/systemd-analyze ]]; then exec /usr/bin/systemd-analyze "$@"; fi
+        [[ $# == 4 && $1 == verify && -f $2 && -f $3 && -f $4 ]] ;;
+    tailscale)
+        case $* in
+            'status --json') /bin/cat "$m/tailscale.json" ;;
+            'serve status --json') /bin/cat "$m/serve.json" ;;
+            "serve --bg --https=8443 $proxy")
+                printf 'add\n' >> "$m/serve-writes"
+                jq --arg hp "$hp" --arg proxy "$proxy" '.TCP["8443"]={HTTPS:true} | .Web[$hp]={Handlers:{"/":{Proxy:$proxy}}}' "$m/serve.json" > "$m/serve.next"
+                mv "$m/serve.next" "$m/serve.json" ;;
+            'serve --https=8443 off')
+                printf 'remove\n' >> "$m/serve-writes"
+                jq --arg hp "$hp" 'del(.TCP["8443"], .Web[$hp])' "$m/serve.json" > "$m/serve.next"
+                mv "$m/serve.next" "$m/serve.json" ;;
+            *) printf 'unexpected tailscale command\n' >&2; exit 97 ;;
+        esac ;;
+    curl)
+        case ${*: -1} in
+            "$proxy/healthz") [[ -f $m/active ]] && printf '204' ;;
+            *)
+                # Production fetch uses -o after the URL. Permit only our file fixture.
+                for arg; do
+                    case $arg in
+                        file:///mock-tail-wake/repo/*) printf '%s\n' "$arg" >> "$m/requests"; exec /usr/bin/curl "$@" ;;
+                    esac
+                done
+                printf 'mock refuses network requests\n' >&2; exit 97 ;;
+        esac ;;
+    ss)
+        case $* in
+            '-H -ltn sport = :8787')
+                if [[ -f $m/foreign-loopback ]]; then printf 'LISTEN 0 128 0.0.0.0:8787 0.0.0.0:*\n';
+                elif [[ -f $m/active ]]; then printf 'LISTEN 0 128 127.0.0.1:8787 0.0.0.0:*\n'; fi ;;
+            '-H -ltn sport = :8443') if [[ -f $m/foreign-8443 ]]; then printf 'LISTEN 0 128 *:8443 *:*\n'; fi ;;
+            *) exit 97 ;;
+        esac ;;
+    ip)
+        case $* in
+            '-4 route show scope link') printf '192.0.2.0/24 dev fixture scope link\n' ;;
+            '-4 route get 192.0.2.255') printf 'broadcast 192.0.2.255 dev fixture src 192.0.2.1\n' ;;
+            '-4 route get '*) printf '198.51.100.255 via 192.0.2.2 dev fixture\n' ;;
+            *) exit 97 ;;
+        esac ;;
+    readlink)
+        if [[ $* == '-- /proc/4242/exe' ]]; then /bin/cat "$m/active"; else exec /usr/bin/readlink "$@"; fi ;;
+    journalctl) printf 'Mock journal\n' ;;
+    *) exit 97 ;;
+esac

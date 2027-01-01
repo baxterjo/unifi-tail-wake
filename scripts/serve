@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+# shellcheck source=scripts/lib
+source "${BASH_SOURCE[0]%/*}/lib"
+root_only
+[[ $# == 1 && ( $1 == start || $1 == remove ) ]] || { err 'internal Serve helper: expected start or remove'; exit 2; }
+[[ -d $STATE && -f $STATE/approved ]] || { err 'missing install state/tailnet policy approval'; exit 1; }
+exec 8> "$STATE/serve.lock"
+flock -w 8 8
+# Remove only the exact private mapping owned by this installation.
+if [[ $1 == remove ]]; then
+    state=$(serve_state)
+    case $state in
+        conflict) err 'refusing teardown: ambiguous or foreign Serve/Funnel mapping on :8443'; exit 1 ;;
+        owned)
+            timeout 6 tailscale serve --https=8443 off </dev/null
+            [[ $(serve_state) == absent ]] || { err 'cannot confirm Serve endpoint removal'; exit 1; } ;;
+    esac
+    rm -f -- "$STATE/serve-owner"
+    exit 0
+fi
+# Confirm the backend is ready before configuring private ingress.
+if ! wait_for 4 health || ! loopback_only; then
+    err 'listener is not loopback-only and ready on :8787'; exit 1
+fi
+dns=$(wait_for 5 tailscale_domain) || { err 'Tailscale not ready: check login, MagicDNS and tailnet HTTPS'; exit 1; }
+case $(serve_state "$dns") in
+    owned) exit 0 ;;
+    absent) ;;
+    *) err 'refusing to change conflicting or unreadable Serve/Funnel state on :8443'; exit 1 ;;
+esac
+sockets=$(listener_port "$PORT")
+[[ -z $sockets ]] || { err 'kernel listener already on :8443'; exit 1; }
+timeout 6 tailscale serve --bg --https=8443 "$PROXY" </dev/null
+[[ $(serve_state "$dns" "$dns:$PORT") == owned ]] || { err 'cannot confirm exact private Serve mapping; inspect it manually'; exit 1; }
+write_state "$STATE/serve-owner" "$dns:$PORT"
