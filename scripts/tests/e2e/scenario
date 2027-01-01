@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[[ $EUID == 0 && -f /.dockerenv && $(< /proc/1/comm) == systemd ]] || {
+    echo 'run only in the disposable E2E systemd container' >&2; exit 2;
+}
+root=/data/tail-wake
+ops=$root/manage.sh
+fixtures=/var/lib/tail-wake-e2e
+suite=/opt/tail-wake-e2e
+release=$suite/releases
+repo=$fixtures/repo
+serve=$fixtures/serve.json
+main=tail-wake.service
+repair=tail-wake-repair.service
+timer=tail-wake-repair.timer
+mapfile -t versions < "$release/versions"
+initial=${versions[0]}
+upgrade=${versions[1]}
+
+# Print the archive stem for version $1.
+asset() { printf 'tail-wake-%s-aarch64-unknown-linux-gnu\n' "$1"; }
+
+# Require the active, unprivileged daemon to be serving version $1.
+check_live() {
+    local version=$1 i pid uid
+    for i in {1..25}; do
+        if [[ $(readlink "$root/current") == "releases/$version" ]] &&
+            timeout 5 "$ops" check >/dev/null 2>&1; then break; fi
+        sleep 1
+    done
+    "$ops" check
+    pid=$(systemctl show -p MainPID --value "$main")
+    uid=$(awk '/^Uid:/ {print $3}' "/proc/$pid/status")
+    [[ $uid == "$(id -u tail-wake)" && $uid != 0 ]]
+    [[ $(readlink "/proc/$pid/exe") == "$root/releases/$version/tail-wake" ]]
+    [[ $("$root/current/tail-wake" --version) == "tail-wake ${version#v}" ]]
+    jq -e '.TCP["8443"].HTTPS and .TCP["443"].HTTPS and (.AllowFunnel == null)' "$serve" >/dev/null
+    python3 "$suite/packet.py" "$(head -n 1 "$fixtures/address")"
+}
+
+# Clear only the wake proxy to mimic losing its Serve state.
+lose_serve() { tailscale serve --https=8443 off; }
+
+case ${1:-} in
+    install)
+        # Configure WoL using only the isolated container LAN.
+        install -d "$fixtures" "$repo/stable" "$fixtures/bundles"
+        install -m 0755 "$suite/tailscale" /usr/local/bin/tailscale
+        printf '%s\n' '{"TCP":{"443":{"HTTPS":true}},"Web":{"ucg.test.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}}}' > "$serve"
+        ip -4 -j addr show dev eth0 | python3 -c '
+import ipaddress, json, sys
+from pathlib import Path
+addr = json.load(sys.stdin)[0]["addr_info"][0]
+iface = ipaddress.IPv4Interface("{local}/{prefixlen}".format(**addr))
+root = Path("/var/lib/tail-wake-e2e")
+(root / "address").write_text(str(iface.ip) + "\n")
+(root / "hosts.toml").write_text(f"""[[hosts]]
+alias = "cachyos"
+mac = "02:12:34:56:78:9a"
+subnet = "{iface.network}"
+broadcast = "{iface.network.broadcast_address}"
+interface = "eth0"
+port = 9321
+allowed_users = ["operator@example.com"]
+""")
+'
+        # Trust a disposable signing key, then install through the entrypoint.
+        openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$fixtures/key.pem" 2>/dev/null
+        openssl pkey -in "$fixtures/key.pem" -pubout -out "$fixtures/public.pem"
+        tar -xzf "$release/$(asset "$initial").tar.gz" -C "$fixtures/bundles"
+        "$fixtures/bundles/$(asset "$initial")/install.sh" --channel stable \
+            --config "$fixtures/hosts.toml" --trust-key "$fixtures/public.pem" \
+            --test-release-base "file://$repo" --confirm-tailnet-policy
+        check_live "$initial"
+        ;;
+    publish-upgrade)
+        # Publish an authenticated fixture through the real channel code path.
+        dir=$repo/$upgrade
+        mkdir "$dir"
+        cp "$release/$(asset "$upgrade").tar.gz" "$dir/"
+        read -r hash _ < <(sha256sum "$dir/$(asset "$upgrade").tar.gz")
+        printf 'version=%s\ntarget=aarch64-unknown-linux-gnu\nsha256=%s\n' "$upgrade" "$hash" > "$repo/stable/channel-stable.txt"
+        openssl dgst -sha256 -sign "$fixtures/key.pem" \
+            -out "$repo/stable/channel-stable.txt.sig" "$repo/stable/channel-stable.txt"
+        ;;
+    updated)
+        check_live "$upgrade"
+        [[ $(readlink "$root/previous") == "releases/$initial" ]]
+        ;;
+    delete-main)
+        # Keep durable files and the enabled firmware recovery unit.
+        systemctl stop "$main"
+        rm "/etc/systemd/system/$main"
+        systemctl daemon-reload
+        lose_serve
+        systemctl is-enabled --quiet "$repair"
+        systemctl is-active --quiet "$timer"
+        ;;
+    recovered)
+        [[ -f /etc/systemd/system/$main ]]
+        systemctl is-enabled --quiet "$timer"
+        cmp "$fixtures/hosts.toml" "$root/hosts.toml"
+        check_live "$upgrade"
+        ;;
+    delete-both)
+        # Simulate losing both boot units and their OS account.
+        systemctl stop "$main"
+        systemctl disable --now "$repair" "$timer"
+        rm "/etc/systemd/system/$main" "/etc/systemd/system/$repair" "/etc/systemd/system/$timer"
+        systemctl daemon-reload
+        lose_serve
+        userdel tail-wake
+        if getent group tail-wake >/dev/null; then groupdel tail-wake; fi
+        ;;
+    manual-repair)
+        # Durable files alone cannot start the service after reboot.
+        if systemctl is-active --quiet "$main" ||
+            curl -qfsS --max-time 2 http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
+            echo 'the service unexpectedly survived losing both units' >&2; exit 1
+        fi
+        "$ops" repair
+        "$ops" repair
+        cmp "$fixtures/hosts.toml" "$root/hosts.toml"
+        check_live "$upgrade"
+        ;;
+    rollback-and-remove)
+        "$ops" rollback
+        [[ $(head -n 1 "$root/state/policy") == "pin:$initial" ]]
+        check_live "$initial"
+        "$ops" uninstall --purge
+        [[ ! -d $root ]]
+        if systemctl is-active --quiet "$main" || getent passwd tail-wake >/dev/null; then
+            echo 'the service or its account survived uninstall' >&2; exit 1
+        fi
+        jq -e '(.TCP | keys) == ["443"] and (.Web | keys) == ["ucg.test.ts.net:443"]' "$serve" >/dev/null
+        ;;
+    *) echo 'unknown E2E phase' >&2; exit 2 ;;
+esac

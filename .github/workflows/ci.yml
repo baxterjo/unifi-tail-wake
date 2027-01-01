@@ -68,3 +68,16 @@ jobs:
             -f ci/Dockerfile.install -t tail-wake-install-test .
           docker run --rm --platform linux/arm64 --network none -v "$PWD:/src:ro" -w /src \
             tail-wake-install-test bash -euc 'scripts/tests/integration /src/dist/*.tar.gz'
+
+  systemd-e2e:
+    runs-on: ubuntu-24.04-arm
+    needs: [linux-arm64]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-arm64-release
+          path: dist
+      - name: Boot systemd and test the release lifecycle
+        run: ci/e2e dist/*.tar.gz
