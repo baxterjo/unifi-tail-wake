@@ -1,0 +1,56 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    runs-on: ubuntu-24.04
+    needs: [ci]
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-arm64-release
+          path: dist
+      - name: Check version, make checksum and sign the stable-channel manifest
+        env:
+          TAG: ${{ github.ref_name }}
+          CHANNEL_SIGNING_KEY: ${{ secrets.TAIL_WAKE_CHANNEL_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          [[ $TAG == "v$version" ]]
+          [[ -n $CHANNEL_SIGNING_KEY ]] || { echo 'release environment signing key is missing' >&2; exit 1; }
+          target=aarch64-unknown-linux-gnu
+          bundle=tail-wake-$TAG-$target.tar.gz
+          cd dist
+          sha256sum "$bundle" > SHA256SUMS
+          read -r hash _ < SHA256SUMS
+          printf 'version=%s\ntarget=%s\nsha256=%s\n' "$TAG" "$target" "$hash" > channel-stable.txt
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$CHANNEL_SIGNING_KEY" > "$key"
+          openssl dgst -sha256 -sign "$key" -out channel-stable.txt.sig channel-stable.txt
+      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish verified build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --verify-tag --generate-notes --latest dist/*.tar.gz dist/SHA256SUMS dist/channel-stable.txt dist/channel-stable.txt.sig
