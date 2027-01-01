@@ -4,7 +4,7 @@ set -euo pipefail
 # Build in a throwaway copy so test versions cannot change the checkout.
 mkdir /tmp/build
 cd /tmp/build
-cp -R /repo/{Cargo.toml,Cargo.lock,rust-toolchain.toml,src,ci,scripts,packaging,examples,install.sh,manage.sh,README.md,LICENSE} .
+cp -R /repo/{Cargo.toml,Cargo.lock,rust-toolchain.toml,src,ci,scripts,packaging,examples,install.sh,manage.sh,README.md,openapi.yaml,LICENSE} .
 target=aarch64-unknown-linux-gnu
 version=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
 [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]

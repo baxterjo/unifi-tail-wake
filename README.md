@@ -79,6 +79,7 @@ curl --fail-with-body --max-time 5 -X POST -H 'X-Wake: 1' \
 
 `sent` means the gateway accepted the packet for sending, not that the PC woke.
 On `429`, wait for `Retry-After` before trying again.
+See [openapi.yaml](openapi.yaml) for the full API contract.
 
 ## Maintenance and troubleshooting
 
