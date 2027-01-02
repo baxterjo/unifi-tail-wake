@@ -85,6 +85,7 @@ See [openapi.yaml](openapi.yaml) for the full API contract.
 
 Run `/data/tail-wake/manage.sh status` or `/data/tail-wake/manage.sh check` as root to inspect the service without waking a host.
 Recovery runs on boot and on a daily timer; only channel installs check for updates.
+After editing `/data/tail-wake/hosts.toml`, run `/data/tail-wake/manage.sh repair` to apply it immediately.
 For startup failures, check `journalctl -b -u tail-wake.service -u tail-wake-repair.service`.
 If the service sends a packet but the PC stays asleep, recheck same-LAN wake and the host’s configured MAC and subnet.
 

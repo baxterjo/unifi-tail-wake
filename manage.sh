@@ -92,11 +92,13 @@ units_ready() {
     done
     if ! ctl is-active --quiet "$TIMER"; then ctl start "$TIMER" || return 1; fi
 }
-# Install config file $1 with root ownership and service-group read access.
+# Install config $1; if supplied, validate with binary $2 and tag $3 before publishing.
 set_config() {
-    local tmp
+    local source=$1 binary=${2:-} version=${3:-} tmp
     tmp=$(mktemp "$ROOT/.hosts.XXXXXXXX") || return 1
-    if ! { cp -- "$1" "$tmp" && chown "root:$IDENT" "$tmp" && chmod 0640 "$tmp" && mv -fT -- "$tmp" "$ROOT/hosts.toml"; }; then
+    if ! { cp -- "$source" "$tmp" && chown "root:$IDENT" "$tmp" && chmod 0640 "$tmp" &&
+        { [[ -z $binary ]] || validate_binary "$binary" "$version" "$tmp"; } &&
+        mv -fT -- "$tmp" "$ROOT/hosts.toml"; }; then
         rm -f -- "$tmp"; return 1
     fi
 }
@@ -162,10 +164,14 @@ main_matches_current() {
     version=$(pointer current) && [[ -n $version ]] && executable=$(main_executable) &&
         [[ $executable == "$ROOT/releases/$version/tail-wake" ]]
 }
-# Check the listener and its owned private Serve mapping.
+# Compare the operator config with the running process's startup snapshot.
+active_config_matches() { cmp -s -- "$ROOT/hosts.toml" "$ROOT/active-hosts.toml"; }
+
+# Check the running release, configuration and private Serve mapping.
 private_ready() {
     local dns state
-    main_matches_current && health && loopback_only && dns=$(tailscale_domain) && state=$(serve_state "$dns") && [[ $state == owned ]]
+    main_matches_current && active_config_matches && health && loopback_only &&
+        dns=$(tailscale_domain) && state=$(serve_state "$dns") && [[ $state == owned ]]
 }
 # Restart the daemon and verify its private endpoint.
 restart_main() {
@@ -180,7 +186,7 @@ safe_serve_state() {
         owned) ;;
         absent)
             sockets=$(listener_port "$PORT") && [[ -z $sockets ]] || { err 'kernel listener already on :8443'; return 1; } ;;
-        *) err 'foreign or ambiguous Serve/Funnel mapping on :8443'; return 1 ;;
+        *) err 'foreign or ambiguous Serve/Funnel mapping for this service'; return 1 ;;
     esac
     printf '%s\n' "$state"
 }
@@ -255,7 +261,7 @@ recover() {
         fi
     else
         if [[ $mode == restart ]] && { [[ -f $UNITS/$MAIN ]] || ctl is-active --quiet "$MAIN"; }; then ctl stop "$MAIN" || return 1; fi
-        if [[ -f $STATE/serve-owner ]]; then "$BOOT/serve" remove || return 1; fi
+        if [[ -f $STATE/serve-owner || -f $STATE/serve-pending ]]; then "$BOOT/serve" remove || return 1; fi
         remove_units || return 1
     fi
     finish_txn
@@ -346,6 +352,7 @@ do_check() {
         [[ -f $UNITS/$MAIN && -f $UNITS/$REPAIR && -f $UNITS/$TIMER ]] && enabled "$REPAIR" && enabled "$TIMER" &&
             ctl is-active --quiet "$MAIN" && ctl is-active --quiet "$TIMER" || { err 'one or more owned units are missing, disabled or not running'; return 1; }
         main_matches_current || { err 'running executable does not match the selected release'; return 1; }
+        active_config_matches || { err 'active configuration differs from hosts.toml; run manage.sh repair'; return 1; }
         running=yes
     fi
     inspect_ports "$running" || return 1
@@ -441,15 +448,15 @@ if [[ $command == install ]]; then
         else write_state "$STATE/test-release-base" "$test_base"; fi
     fi
     create_identity
+    stage_bundle "$src" "$version"
     if [[ -e $ROOT/hosts.toml || -L $ROOT/hosts.toml ]]; then
         [[ -f $ROOT/hosts.toml && ! -L $ROOT/hosts.toml ]] || { err 'unsafe hosts.toml'; exit 1; }
         [[ -z $config ]] || cmp -s "$config" "$ROOT/hosts.toml" || { err 'will not overwrite existing hosts.toml'; exit 1; }
-        set_config "$ROOT/hosts.toml"
+        config=$ROOT/hosts.toml
     else
         [[ -n $config && -f $config ]] || { err 'provide --config FILE or pre-place /data/tail-wake/hosts.toml'; exit 1; }
-        set_config "$config"
     fi
-    stage_bundle "$src" "$version"
+    set_config "$config" "$ROOT/releases/$version/tail-wake" "$version"
     write_state "$STATE/unit-owner" yes
     write_state "$STATE/approved" yes
     policy=pin:$version
@@ -519,10 +526,11 @@ case $command in
         purge=${1:-}
         check_units
         state=$(serve_state)
-        [[ $state != conflict ]] || { err 'foreign Serve/Funnel mapping on :8443; refusing uninstall'; exit 1; }
+        [[ $state != conflict ]] || { err 'foreign Serve/Funnel mapping for this service; refusing uninstall'; exit 1; }
         if [[ -f $UNITS/$MAIN ]] || ctl is-active --quiet "$MAIN"; then ctl stop "$MAIN"; fi
         "$BOOT/serve" remove
         remove_units
+        rm -f -- "$ROOT/active-hosts.toml"
         chown root:root "$ROOT/hosts.toml"; chmod 0600 "$ROOT/hosts.toml"
         userdel "$IDENT"
         if getent group "$IDENT" >/dev/null; then groupdel "$IDENT"; fi

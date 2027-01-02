@@ -31,6 +31,7 @@ case ${0##*/} in
                 rm -f "$m/active"
                 readlink "$root/current" >> "$m/restarts"
                 if [[ -f $m/fail-start && $(<"$m/fail-start") == "$(readlink "$root/current")" ]]; then exit 1; fi
+                "$root/bootstrap/serve" prepare
                 printf '%s/%s/tail-wake\n' "$root" "$(readlink "$root/current")" > "$m/active"
                 if ! "$root/bootstrap/serve" start; then rm -f "$m/active"; exit 1; fi ;;
             stop)
@@ -45,11 +46,18 @@ case ${0##*/} in
     tailscale)
         case $* in
             'status --json') /bin/cat "$m/tailscale.json" ;;
-            'serve status --json') /bin/cat "$m/serve.json" ;;
+            'serve status --json')
+                if [[ -f $m/status-failures ]]; then
+                    remaining=$(<"$m/status-failures")
+                    if (( remaining > 1 )); then printf '%s\n' "$((remaining - 1))" > "$m/status-failures"; else rm "$m/status-failures"; fi
+                    exit 124
+                fi
+                /bin/cat "$m/serve.json" ;;
             "serve --bg --https=8443 $proxy")
                 printf 'add\n' >> "$m/serve-writes"
                 jq --arg hp "$hp" --arg proxy "$proxy" '.TCP["8443"]={HTTPS:true} | .Web[$hp]={Handlers:{"/":{Proxy:$proxy}}}' "$m/serve.json" > "$m/serve.next"
-                mv "$m/serve.next" "$m/serve.json" ;;
+                mv "$m/serve.next" "$m/serve.json"
+                if [[ -f $m/fail-after-create ]]; then mv "$m/fail-after-create" "$m/status-failures"; fi ;;
             'serve --https=8443 off')
                 printf 'remove\n' >> "$m/serve-writes"
                 jq --arg hp "$hp" 'del(.TCP["8443"], .Web[$hp])' "$m/serve.json" > "$m/serve.next"

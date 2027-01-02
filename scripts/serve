@@ -3,7 +3,7 @@ set -euo pipefail
 # shellcheck source=scripts/lib
 source "${BASH_SOURCE[0]%/*}/lib"
 root_only
-[[ $# == 1 && ( $1 == start || $1 == remove ) ]] || { err 'internal Serve helper: expected start or remove'; exit 2; }
+[[ $# == 1 && ( $1 == prepare || $1 == start || $1 == remove ) ]] || { err 'internal Serve helper: expected prepare, start or remove'; exit 2; }
 [[ -d $STATE && -f $STATE/approved ]] || { err 'missing install state/tailnet policy approval'; exit 1; }
 exec 8> "$STATE/serve.lock"
 flock -w 8 8
@@ -16,21 +16,46 @@ if [[ $1 == remove ]]; then
             timeout 6 tailscale serve --https=8443 off </dev/null
             [[ $(serve_state) == absent ]] || { err 'cannot confirm Serve endpoint removal'; exit 1; } ;;
     esac
-    rm -f -- "$STATE/serve-owner"
+    rm -f -- "$STATE/serve-owner" "$STATE/serve-pending"
     exit 0
 fi
-# Confirm the backend is ready before configuring private ingress.
+
+# Snapshot the operator config into the protected active file.
+snapshot_config() {
+    local tmp
+    [[ -f $ROOT/hosts.toml && ! -L $ROOT/hosts.toml ]] || { err 'unsafe hosts.toml'; return 1; }
+    tmp=$(mktemp "$ROOT/.active.XXXXXXXX") || return 1
+    if ! { cp -- "$ROOT/hosts.toml" "$tmp" && chown "root:$IDENT" "$tmp" &&
+        chmod 0640 "$tmp" && mv -fT -- "$tmp" "$ROOT/active-hosts.toml"; }; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
+
+# Check every frontend before permitting the backend to listen.
+dns=$(wait_for 5 tailscale_domain) || { err 'Tailscale not ready: check login, MagicDNS and tailnet HTTPS'; exit 1; }
+state=$(serve_state "$dns") || { err 'unreadable Serve/Funnel state'; exit 1; }
+case $state in
+    owned) ;;
+    absent)
+        sockets=$(listener_port "$PORT")
+        [[ -z $sockets ]] || { err 'kernel listener already on :8443'; exit 1; } ;;
+    *) err 'refusing conflicting Serve/Funnel configuration'; exit 1 ;;
+esac
+if [[ $1 == prepare ]]; then
+    sockets=$(listener_port 8787)
+    [[ -z $sockets ]] || { err 'kernel listener already on :8787'; exit 1; }
+    snapshot_config
+    exit
+fi
+
+# Journal a successful creation before verifying the exact mapping.
 if ! wait_for 4 health || ! loopback_only; then
     err 'listener is not loopback-only and ready on :8787'; exit 1
 fi
-dns=$(wait_for 5 tailscale_domain) || { err 'Tailscale not ready: check login, MagicDNS and tailnet HTTPS'; exit 1; }
-case $(serve_state "$dns") in
-    owned) exit 0 ;;
-    absent) ;;
-    *) err 'refusing to change conflicting or unreadable Serve/Funnel state on :8443'; exit 1 ;;
-esac
-sockets=$(listener_port "$PORT")
-[[ -z $sockets ]] || { err 'kernel listener already on :8443'; exit 1; }
-timeout 6 tailscale serve --bg --https=8443 "$PROXY" </dev/null
-[[ $(serve_state "$dns" "$dns:$PORT") == owned ]] || { err 'cannot confirm exact private Serve mapping; inspect it manually'; exit 1; }
-write_state "$STATE/serve-owner" "$dns:$PORT"
+if [[ $state == absent ]]; then
+    timeout 6 tailscale serve --bg --https=8443 "$PROXY" </dev/null
+    write_state "$STATE/serve-pending" "$dns:$PORT"
+    [[ $(serve_state "$dns") == owned ]] || { err 'cannot confirm exact private Serve mapping'; exit 1; }
+fi
+if [[ -f $STATE/serve-pending ]]; then mv -fT -- "$STATE/serve-pending" "$STATE/serve-owner"; fi

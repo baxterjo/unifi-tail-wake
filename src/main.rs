@@ -1,5 +1,6 @@
 use std::{error::Error, net::SocketAddr, path::PathBuf};
 
+use clap::Parser;
 use tail_wake::{
     config,
     domain::{ports::MonotonicClock, service::Service},
@@ -9,36 +10,30 @@ use tail_wake::{
 
 const LISTEN: &str = "127.0.0.1:8787";
 const CONFIG: &str = "/data/tail-wake/hosts.toml";
-const USAGE: &str = "Usage: tail-wake [--config PATH] [--check-config]\n       tail-wake --version";
+
+#[derive(Parser)]
+#[command(
+    name = "tail-wake",
+    version,
+    about = "Serve private Wake-on-LAN requests"
+)]
+struct Cli {
+    /// Read host definitions from this TOML file.
+    #[arg(long, default_value = CONFIG, value_name = "PATH")]
+    config: PathBuf,
+
+    /// Validate the config and exit without opening a listener.
+    #[arg(long)]
+    check_config: bool,
+}
 
 /// Parses CLI options and starts the loopback service unless validating config.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // Parse the command line before opening any gateway sockets.
-    let mut args = std::env::args_os().skip(1);
-    let mut path = None;
-    let mut check = false;
-    while let Some(argument) = args.next() {
-        match argument.to_str() {
-            Some("--version") if args.len() == 0 && path.is_none() && !check => {
-                println!("tail-wake {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            Some("--help" | "-h") => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            Some("--config") if path.is_none() => {
-                path = Some(PathBuf::from(args.next().ok_or(USAGE)?));
-            }
-            Some("--check-config") if !check => check = true,
-            _ => return Err(USAGE.into()),
-        }
-    }
-    // Load and validate the complete configuration before serving.
-    let path = path.unwrap_or_else(|| PathBuf::from(CONFIG));
-    let hosts = config::load(&path)?;
-    if check {
+    // Parse arguments and validate the config before opening sockets.
+    let cli = Cli::parse();
+    let hosts = config::load(&cli.config)?;
+    if cli.check_config {
         println!("configuration valid ({} hosts)", hosts.len());
         return Ok(());
     }

@@ -32,8 +32,8 @@ def expect_silence(receiver):
     raise AssertionError("rejected HTTP request emitted a datagram")
 
 
-def main(lan_ip):
-    """Prove loopback-only HTTP and a matching broadcast sourced from lan_ip."""
+def main(lan_ip, allowed_user):
+    """Verify loopback, authorization for allowed_user, and broadcast from lan_ip."""
     try:
         with socket.create_connection((lan_ip, 8787), timeout=1):
             raise AssertionError("wake backend is reachable through the LAN IP")
@@ -46,8 +46,15 @@ def main(lan_ip):
         assert request()[0] == 403
         expect_silence(receiver)
 
-        # Supply the header directly to stand in for the trusted Serve proxy.
-        identity = {"Tailscale-User-Login": "operator@example.com"}
+        # Supply identities directly to stand in for the trusted proxy.
+        rejected_user = (
+            "denied@example.com"
+            if allowed_user == "operator@example.com"
+            else "operator@example.com"
+        )
+        assert request({"Tailscale-User-Login": rejected_user})[0] == 403
+        expect_silence(receiver)
+        identity = {"Tailscale-User-Login": allowed_user}
         status, body = request(identity)
         assert status == 200, (status, body)
         assert json.loads(body) == {"status": "sent", "alias": "cachyos"}
@@ -62,4 +69,4 @@ def main(lan_ip):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2])

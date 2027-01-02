@@ -71,22 +71,31 @@ async fn wake<S: WakeService>(State(service): State<S>, request: Request) -> Res
         }
         Err(error) => {
             tracing::info!(alias, outcome = "rejected", reason = %error);
-            match error {
-                WakeError::UnknownHost => StatusCode::NOT_FOUND.into_response(),
-                WakeError::Forbidden => StatusCode::FORBIDDEN.into_response(),
-                WakeError::Limited(delay) => {
-                    let seconds = delay.as_secs() + u64::from(delay.subsec_nanos() != 0);
-                    (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        [(header::RETRY_AFTER, seconds.to_string())],
-                    )
-                        .into_response()
-                }
-                WakeError::Delivery(cause) => {
-                    tracing::warn!(alias, error = %cause, "LAN send failed");
-                    StatusCode::SERVICE_UNAVAILABLE.into_response()
-                }
+            if let WakeError::Delivery(cause) = &error {
+                tracing::warn!(alias, error = %cause, "LAN send failed");
             }
+            WakeRejection(error).into_response()
+        }
+    }
+}
+
+struct WakeRejection(WakeError);
+
+impl IntoResponse for WakeRejection {
+    /// Maps a wake rejection to an empty HTTP response and optional retry delay.
+    fn into_response(self) -> Response {
+        match self.0 {
+            WakeError::UnknownHost => StatusCode::NOT_FOUND.into_response(),
+            WakeError::Forbidden => StatusCode::FORBIDDEN.into_response(),
+            WakeError::Limited(delay) => {
+                let seconds = delay.as_secs() + u64::from(delay.subsec_nanos() != 0);
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, seconds.to_string())],
+                )
+                    .into_response()
+            }
+            WakeError::Delivery(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
 }

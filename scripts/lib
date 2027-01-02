@@ -129,12 +129,12 @@ tailscale_domain() {
         | select(any(.CertDomains[]?; ascii_downcase | sub("\\.$"; "") == $dns)) | $dns
     ' <<< "$status"
 }
-# Classify port ownership as absent, owned, or conflict for optional DNS name $1.
-# Optional $2 checks a just-created mapping before recording its ownership.
+# Classify Serve ownership for optional DNS name $1, including pending creations.
 serve_state() {
-    local owner=${2:-} json dns=${1:-} state
-    if [[ -f $STATE/serve-owner ]]; then
-        read -r owner < "$STATE/serve-owner" || return 1
+    local owner='' json dns=${1:-} state marker=$STATE/serve-owner
+    if [[ -f $STATE/serve-pending ]]; then marker=$STATE/serve-pending; fi
+    if [[ -f $marker ]]; then
+        read -r owner < "$marker" || return 1
         [[ $owner =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+:8443$ ]] || return 1
         if [[ -n $dns && $owner != "$dns:$PORT" ]]; then printf 'conflict\n'; return; fi
     fi
@@ -144,11 +144,18 @@ serve_state() {
         def at_port($obj): ($obj // {} | keys | any(on_port));
         def uses_port:
             ((.TCP // {}) | has($port)) or at_port(.Web) or at_port(.AllowFunnel);
+        def other_backend_proxy:
+            # Exempt only our exact root handler. Inspect all remaining handlers,
+            # including foreground and service mappings and raw TCP forwards.
+            (if $hp != "" and .Web[$hp].Handlers["/"] == {Proxy:$proxy}
+             then del(.Web[$hp].Handlers["/"]) else . end)
+            | any(.. | objects | (.Proxy?, .TCPForward?) | strings;
+                  test("^([a-z][a-z0-9+.-]*://)?[^/?#]+:8787([/?#]|$)"; "i"));
         if . == null then "absent"
         elif type != "object" then error("invalid Serve status")
         elif (keys_unsorted - ["TCP","Web","AllowFunnel","Foreground","Services"] | length) > 0 then "conflict"
         elif any((.Foreground // {})[], (.Services // {})[]; uses_port) then "conflict"
-        elif at_port(.AllowFunnel) then "conflict"
+        elif at_port(.AllowFunnel) or other_backend_proxy then "conflict"
         elif (uses_port | not) then "absent"
         elif ($hp != "" and .TCP[$port] == {HTTPS:true}
               and (.Web | with_entries(select(.key | on_port))) == {($hp): {Handlers: {"/": {Proxy:$proxy}}}})

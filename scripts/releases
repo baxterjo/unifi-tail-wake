@@ -14,12 +14,15 @@ bundle_layout() {
     done
     bad=$(find "$src" ! -type f ! -type d -print -quit) && [[ -z $bad ]]
 }
-# Run binary $1 as the daemon user and check expected version $2 and config $3.
-validate_binary() {
-    local bin=$1 version=$2 config=$3 reported
+# Verify that binary $1 can run as the service user and reports tag $2.
+validate_version() {
+    local bin=$1 version=$2 reported
     reported=$(timeout 8 runuser -u "$IDENT" -- "$bin" --version) || { err 'cannot execute release as the service user (check ABI and permissions)'; return 1; }
     [[ $reported == "tail-wake ${version#v}" ]] || { err "binary version mismatch (expected $version)"; return 1; }
-    timeout 8 runuser -u "$IDENT" -- "$bin" --config "$config" --check-config
+}
+# Check binary $1 against tag $2 and validate config file $3 unprivileged.
+validate_binary() {
+    validate_version "$1" "$2" && timeout 8 runuser -u "$IDENT" -- "$1" --config "$3" --check-config
 }
 # Stage bundle directory $1 as version $2 without overwriting different content.
 stage_bundle() {
@@ -29,11 +32,15 @@ stage_bundle() {
         [[ -d $dst && ! -L $dst ]] || { err "unsafe release path: $dst"; return 1; }
         # Never rebind an installed version to different bytes, even on explicit update.
         timeout 15 diff -qr -- "$src" "$dst" >/dev/null || { err "$version is already installed with different contents"; return 1; }
+        validate_version "$dst/tail-wake" "$version"
     else
         stage=$(mktemp -d "$ROOT/releases/.stage.XXXXXXXX") || return 1
         if ! { cp -R -- "$src/." "$stage" && chmod -R a-s,a-t,go-w,a+rX -- "$stage" &&
             chown -R root:root -- "$stage" && chmod 0755 "$stage" "$stage/tail-wake" &&
-            mv -T -- "$stage" "$dst"; }; then rm -rf -- "$stage"; return 1; fi
+            validate_version "$stage/tail-wake" "$version" && mv -T -- "$stage" "$dst"; }; then
+            rm -rf -- "$stage"
+            return 1
+        fi
     fi
 }
 # Verify the pinned public key or enroll the supplied public PEM path $1.

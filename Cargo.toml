@@ -6,6 +6,7 @@ rust-version = "1.95"
 license = "MIT"
 
 [dependencies]
+clap = { version = "4.5", features = ["derive"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 ipnet = { version = "2", features = ["serde"] }
 nix = { version = "0.30", features = ["net", "uio"] }

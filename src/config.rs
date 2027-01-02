@@ -10,6 +10,7 @@ use serde::Deserialize;
 use crate::domain::models::{Host, valid_alias};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const DEFAULT_WAKE_PORT: u16 = 9;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -40,9 +41,9 @@ struct HostConfig {
     allowed_users: Option<Vec<String>>,
 }
 
-/// Returns the default UDP destination port for Wake-on-LAN.
-fn default_port() -> u16 {
-    9
+/// Supplies the default wake port to Serde's field-default callback.
+const fn default_port() -> u16 {
+    DEFAULT_WAKE_PORT
 }
 
 /// Parses `input` as six colon-delimited hexadecimal bytes for a unicast MAC.

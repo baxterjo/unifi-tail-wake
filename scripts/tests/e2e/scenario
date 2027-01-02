@@ -21,9 +21,9 @@ upgrade=${versions[1]}
 # Print the archive stem for version $1.
 asset() { printf 'tail-wake-%s-aarch64-unknown-linux-gnu\n' "$1"; }
 
-# Require the active, unprivileged daemon to be serving version $1.
+# Check the live release $1 and optional allowed user $2.
 check_live() {
-    local version=$1 i pid uid
+    local version=$1 allowed_user=${2:-operator@example.com} i pid uid
     for i in {1..25}; do
         if [[ $(readlink "$root/current") == "releases/$version" ]] &&
             timeout 5 "$ops" check >/dev/null 2>&1; then break; fi
@@ -36,7 +36,9 @@ check_live() {
     [[ $(readlink "/proc/$pid/exe") == "$root/releases/$version/tail-wake" ]]
     [[ $("$root/current/tail-wake" --version) == "tail-wake ${version#v}" ]]
     jq -e '.TCP["8443"].HTTPS and .TCP["443"].HTTPS and (.AllowFunnel == null)' "$serve" >/dev/null
-    python3 "$suite/packet.py" "$(head -n 1 "$fixtures/address")"
+    python3 "$suite/packet.py" "$(head -n 1 "$fixtures/address")" "$allowed_user"
+    journalctl --sync
+    journalctl -b -u "$main" "_PID=$pid" -o cat --no-pager | grep -F 'outcome="sent"' >/dev/null
 }
 
 # Clear only the wake proxy to mimic losing its Serve state.
@@ -73,6 +75,19 @@ allowed_users = ["operator@example.com"]
             --config "$fixtures/hosts.toml" --trust-key "$fixtures/public.pem" \
             --test-release-base "file://$repo" --confirm-tailnet-policy
         check_live "$initial"
+        ;;
+    config-repair)
+        # Make repair enforce the new allowlist in the real daemon.
+        awk '{gsub(/operator@example.com/, "replacement@example.com"); print}' \
+            "$fixtures/hosts.toml" > "$root/hosts.toml"
+        if "$ops" check > "$fixtures/config-check" 2>&1; then
+            echo 'check accepted a stale allowlist' >&2; exit 1
+        fi
+        grep -F 'active configuration differs' "$fixtures/config-check"
+        "$ops" repair
+        check_live "$initial" replacement@example.com
+        cp "$fixtures/hosts.toml" "$root/hosts.toml"
+        "$ops" repair
         ;;
     publish-upgrade)
         # Publish an authenticated fixture through the real channel code path.

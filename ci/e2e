@@ -2,8 +2,8 @@
 set -euo pipefail
 
 repo=$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd)
-rust_image=${RUST_IMAGE:-rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1}
-test_image=${TEST_IMAGE:-debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c}
+rust_image=${RUST_IMAGE:-rust:1.95.0-bookworm}
+test_image=${TEST_IMAGE:-debian:12-slim}
 [[ $# -le 1 ]] || { echo 'usage: ci/e2e [CI-release.tar.gz]' >&2; exit 2; }
 work=$(mktemp -d)
 name=tail-wake-e2e-$$-$RANDOM
@@ -60,6 +60,7 @@ docker exec "$container_id" mkdir -p /opt/tail-wake-e2e
 docker cp "$repo/scripts/tests/e2e/." "$container_id:/opt/tail-wake-e2e/"
 docker cp "$work/releases" "$container_id:/opt/tail-wake-e2e/"
 phase install
+phase config-repair
 phase publish-upgrade
 docker restart --time 10 "$container_id" >/dev/null
 boot_ready
