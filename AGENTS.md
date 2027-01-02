@@ -7,13 +7,13 @@ Do not commit automatically; keep requested commits reviewable and buildable.
 
 - Target: GNU/Linux ARM64 (`aarch64-unknown-linux-gnu`) on UniFi Cloud Gateway Fiber. Build against the Debian Bookworm release image; verify the loader and glibc compatibility on-device. Other firmware and architectures are not validated.
 - Gateway: systemd, writable and executable `/data`, Bash, GNU coreutils and tar, Linux user/network tools, `curl`, and `jq`. Channel mode also needs OpenSSL and a separately provisioned public PEM. The installer preflights the platform and tools.
-- Tailscale is an external prerequisite: MagicDNS, HTTPS, and an unused TCP `8443` Serve port. Do not install or change Tailscale itself, advertise subnet routes, alter UniFi firewall rules, or use Funnel.
+- Tailscale is an external prerequisite: MagicDNS, HTTPS, and an unused TCP Serve port (`serve_port`, default `8443`). Do not install or change Tailscale itself, advertise subnet routes, alter UniFi firewall rules, or use Funnel.
 - Development: use `rust-toolchain.toml` and `Cargo.lock`. Docker tests require Linux ARM64 support; the real-systemd suite also needs cgroup v2 and privileged Docker on a trusted development machine or disposable CI runner.
 
 ## Implementation boundaries
 
 - Follow the [hexagonal service example](https://github.com/howtocodeit/hexarch/tree/3-simple-service). Keep models, ports and wake rules in `src/domain`, HTTP in `src/inbound`, Linux UDP in `src/outbound`, and composition in `src/main.rs`.
-- Serve proxies HTTPS `:8443` to HTTP `127.0.0.1:8787`. Accept only `POST /v1/wake/{alias}` with `X-Wake: 1`, an empty body, and no query. `/healthz` has no side effects. A successful send is not confirmation that a host woke.
+- Serve proxies configured HTTPS `serve_port` to HTTP `127.0.0.1:8787`. Gateway helpers read the validated `--print-serve-port` value rather than parsing TOML independently. Accept only `POST /v1/wake/{alias}` with `X-Wake: 1`, an empty body, and no query. `/healthz` has no side effects. A successful send is not confirmation that a host woke.
 - The allowlist supplies all packet destinations. Never accept a MAC, address, interface, or command from a request. Pin the 102-byte UDP broadcast to the selected directly attached LAN using the Linux adapter; no raw socket, privileged port bind, or routing workaround is needed.
 - Tailnet grants are additive and limit the port, not individual aliases. `allowed_users` gates an alias using the Serve-injected `Tailscale-User-Login`; tagged callers lack that user identity. Keep the listener loopback-only and preserve the per-alias cooldown and global rate limit.
 - `install.sh` at the root starts installation from a verified release bundle. `manage.sh` is the single lifecycle command, installed at `/data/tail-wake/manage.sh` with the last known-good release and durable state nearby.

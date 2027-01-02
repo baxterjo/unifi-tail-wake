@@ -76,7 +76,7 @@ fn fixture() -> (Service<Recorder, FakeClock>, Recorder, FakeClock) {
     let recorder = Recorder::default();
     (
         Service::new(
-            config::parse(HOSTS).unwrap(),
+            config::parse(HOSTS).unwrap().hosts,
             recorder.clone(),
             clock.clone(),
         ),
@@ -110,10 +110,21 @@ fn exact_packets_and_subnet_destinations() {
     assert_eq!(sent.len(), 2);
 }
 
+/// Checks the default and an explicit HTTPS Serve port.
+#[test]
+fn chooses_serve_port_from_config() {
+    assert_eq!(config::parse(HOSTS).unwrap().serve_port, 8443);
+    let custom = format!("serve_port = 9443\n{HOSTS}");
+    assert_eq!(config::parse(&custom).unwrap().serve_port, 9443);
+}
+
 /// Checks that a malformed host invalidates the whole configuration.
 #[test]
 fn checks_configuration_as_a_whole() {
     for config in [
+        format!("serve_port = 0\n{HOSTS}"),
+        format!("serve_port = 8787\n{HOSTS}"),
+        format!("serve_port = 65536\n{HOSTS}"),
         HOSTS.replace("192.168.1.255", "192.168.1.254"),
         HOSTS.replace("192.168.1.0/24", "192.168.1.5/24"),
         HOSTS.replace("02:12:34:56:78:9a", "ff:ff:ff:ff:ff:ff"),
@@ -162,7 +173,7 @@ fn limits_are_atomic_and_expire() {
 #[test]
 fn global_limit_spans_aliases() {
     let (_, recorder, clock) = fixture();
-    let template = config::parse(HOSTS).unwrap().remove("lab").unwrap();
+    let template = config::parse(HOSTS).unwrap().hosts.remove("lab").unwrap();
     let hosts = (0..11)
         .map(|i| (format!("host-{i}"), template.clone()))
         .collect();
@@ -295,7 +306,7 @@ async fn http_reports_send_failure_without_claiming_success() {
         ..Recorder::default()
     };
     let app = http::router(Service::new(
-        config::parse(HOSTS).unwrap(),
+        config::parse(HOSTS).unwrap().hosts,
         sender.clone(),
         FakeClock(Arc::new(Mutex::new(Instant::now()))),
     ));

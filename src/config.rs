@@ -11,6 +11,8 @@ use crate::domain::models::{Host, valid_alias};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const DEFAULT_WAKE_PORT: u16 = 9;
+const DEFAULT_SERVE_PORT: u16 = 8443;
+pub const BACKEND_PORT: u16 = 8787;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -24,8 +26,15 @@ pub enum ConfigError {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+struct ConfigFile {
+    #[serde(default = "default_serve_port")]
+    serve_port: u16,
     hosts: Vec<HostConfig>,
+}
+
+pub struct Config {
+    pub serve_port: u16,
+    pub hosts: HashMap<String, Host>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +55,11 @@ const fn default_port() -> u16 {
     DEFAULT_WAKE_PORT
 }
 
+/// Supplies the default HTTPS frontend port when it is omitted.
+const fn default_serve_port() -> u16 {
+    DEFAULT_SERVE_PORT
+}
+
 /// Parses `input` as six colon-delimited hexadecimal bytes for a unicast MAC.
 fn mac_bytes(input: &str) -> Option<[u8; 6]> {
     let mut result = [0; 6];
@@ -61,7 +75,7 @@ fn mac_bytes(input: &str) -> Option<[u8; 6]> {
 }
 
 /// Reads the bounded TOML file at `path` and validates every host.
-pub fn load(path: &Path) -> Result<HashMap<String, Host>, ConfigError> {
+pub fn load(path: &Path) -> Result<Config, ConfigError> {
     use std::io::Read;
     let mut buffer = String::new();
     std::fs::File::open(path)?
@@ -71,12 +85,17 @@ pub fn load(path: &Path) -> Result<HashMap<String, Host>, ConfigError> {
 }
 
 /// Validates the TOML in `input` and indexes hosts by their unique aliases.
-pub fn parse(input: &str) -> Result<HashMap<String, Host>, ConfigError> {
+pub fn parse(input: &str) -> Result<Config, ConfigError> {
     // Reject oversized or empty configurations before validating entries.
     if input.len() as u64 > MAX_CONFIG_BYTES {
         return Err(ConfigError::Invalid("configuration exceeds 1 MiB".into()));
     }
-    let config: Config = toml::from_str(input).map_err(|_| ConfigError::Syntax)?;
+    let config: ConfigFile = toml::from_str(input).map_err(|_| ConfigError::Syntax)?;
+    if config.serve_port == 0 || config.serve_port == BACKEND_PORT {
+        return Err(ConfigError::Invalid(format!(
+            "serve_port must be a valid TCP port other than {BACKEND_PORT}"
+        )));
+    }
     if config.hosts.is_empty() {
         return Err(ConfigError::Invalid("no hosts configured".into()));
     }
@@ -142,5 +161,8 @@ pub fn parse(input: &str) -> Result<HashMap<String, Host>, ConfigError> {
             return Err(ConfigError::Invalid(format!("duplicate alias: {alias}")));
         }
     }
-    Ok(hosts)
+    Ok(Config {
+        serve_port: config.serve_port,
+        hosts,
+    })
 }

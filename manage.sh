@@ -92,12 +92,13 @@ units_ready() {
     done
     if ! ctl is-active --quiet "$TIMER"; then ctl start "$TIMER" || return 1; fi
 }
-# Install config $1; if supplied, validate with binary $2 and tag $3 before publishing.
+# Install config $1, optionally checking binary $2, tag $3, and running state $4.
 set_config() {
-    local source=$1 binary=${2:-} version=${3:-} tmp
+    local source=$1 binary=${2:-} version=${3:-} running=${4:-} tmp port
     tmp=$(mktemp "$ROOT/.hosts.XXXXXXXX") || return 1
     if ! { cp -- "$source" "$tmp" && chown "root:$IDENT" "$tmp" && chmod 0640 "$tmp" &&
-        { [[ -z $binary ]] || validate_binary "$binary" "$version" "$tmp"; } &&
+        { [[ -z $binary ]] || { validate_binary "$binary" "$version" "$tmp" &&
+            port=$(config_serve_port "$binary" "$tmp") && inspect_ports "$running" "$port"; }; } &&
         mv -fT -- "$tmp" "$ROOT/hosts.toml"; }; then
         rm -f -- "$tmp"; return 1
     fi
@@ -133,12 +134,20 @@ restore_identity() {
     fi
     identity
 }
-# Install the stable recovery helpers from bundle directory $1 if absent.
+# Install the durable helpers from $1; refresh remnants of an unactivated install.
 bootstrap() {
-    local src=$1 tmp file
+    local src=$1 tmp file refresh=no
+    if [[ ! -e $STATE/approved && ! -e $TXN && ! -L $ROOT/current ]]; then refresh=yes; fi
     if [[ -d $BOOT ]]; then
         secure_dir "$BOOT" || return 1
         for file in lib releases serve "$REPAIR" "$TIMER"; do [[ -f $BOOT/$file && ! -L $BOOT/$file ]] || return 1; done
+        if [[ $refresh == yes ]]; then
+            atomic_file "$BOOT/serve" 0700 "$src/scripts/serve" &&
+                atomic_file "$BOOT/lib" 0600 "$src/scripts/lib" &&
+                atomic_file "$BOOT/releases" 0600 "$src/scripts/releases" &&
+                atomic_file "$BOOT/$REPAIR" 0600 "$src/packaging/systemd/$REPAIR" &&
+                atomic_file "$BOOT/$TIMER" 0600 "$src/packaging/systemd/$TIMER" || return 1
+        fi
     else
         [[ ! -e $BOOT && ! -L $BOOT ]] || return 1
         tmp=$(mktemp -d "$ROOT/.bootstrap.XXXXXXXX") || return 1
@@ -148,10 +157,10 @@ bootstrap() {
             mv -T -- "$tmp" "$BOOT"; }; then rm -rf -- "$tmp"; return 1; fi
     fi
     if [[ -e $ROOT/manage.sh || -L $ROOT/manage.sh ]]; then
-        [[ -f $ROOT/manage.sh && -x $ROOT/manage.sh && ! -L $ROOT/manage.sh ]]
-    else
-        atomic_file "$ROOT/manage.sh" 0700 "$src/manage.sh"
+        [[ -f $ROOT/manage.sh && -x $ROOT/manage.sh && ! -L $ROOT/manage.sh ]] || return 1
+        if [[ $refresh == no ]]; then return 0; fi
     fi
+    atomic_file "$ROOT/manage.sh" 0700 "$src/manage.sh"
 }
 # Resolve the executable path for the running systemd main process.
 main_executable() {
@@ -169,32 +178,42 @@ active_config_matches() { cmp -s -- "$ROOT/hosts.toml" "$ROOT/active-hosts.toml"
 
 # Check the running release, configuration and private Serve mapping.
 private_ready() {
-    local dns state
+    local dns state port
     main_matches_current && active_config_matches && health && loopback_only &&
-        dns=$(tailscale_domain) && state=$(serve_state "$dns") && [[ $state == owned ]]
+        port=$(config_serve_port "$ROOT/current/tail-wake" "$ROOT/active-hosts.toml") &&
+        dns=$(tailscale_domain) && state=$(serve_state "$port" "$dns") && [[ $state == owned ]]
 }
 # Restart the daemon and verify its private endpoint.
 restart_main() {
     ctl reset-failed "$MAIN" >/dev/null 2>&1 || :
     timeout 65 systemctl restart "$MAIN" && ctl is-active --quiet "$MAIN" && private_ready
 }
-# Check that the Serve mapping for DNS name $1 can be managed safely.
+# Require an existing owned frontend, if any, to remain on port $1.
+check_port_change() {
+    local frontend
+    frontend=$(recorded_frontend) || return 1
+    if [[ -n $frontend && ${frontend##*:} != "$1" ]]; then
+        err 'Serve port changed; uninstall before installing on a different port'
+    fi
+}
+# Check that Serve port $1 and optional DNS name $2 can be managed safely.
 safe_serve_state() {
-    local state sockets
-    state=$(serve_state "${1:-}") || { err 'cannot read Serve/Funnel configuration'; return 1; }
+    local port=$1 state sockets
+    check_port_change "$port" || return 1
+    state=$(serve_state "$port" "${2:-}") || { err 'cannot read Serve/Funnel configuration'; return 1; }
     case $state in
         owned) ;;
         absent)
-            sockets=$(listener_port "$PORT") && [[ -z $sockets ]] || { err 'kernel listener already on :8443'; return 1; } ;;
+            sockets=$(listener_port "$port") && [[ -z $sockets ]] || { err "kernel listener already on :$port"; return 1; } ;;
         *) err 'foreign or ambiguous Serve/Funnel mapping for this service'; return 1 ;;
     esac
     printf '%s\n' "$state"
 }
-# Check port ownership and listener readiness for expected running state $1.
+# Check listener state $1 and ownership of configured HTTPS port $2.
 inspect_ports() {
-    local running=$1 dns state sockets
+    local running=$1 port=$2 dns state sockets
     dns=$(tailscale_domain) || { err 'Tailscale login, MagicDNS or tailnet HTTPS unavailable'; return 1; }
-    state=$(safe_serve_state "$dns") || return 1
+    state=$(safe_serve_state "$port" "$dns") || return 1
     if [[ $running == yes ]]; then
         [[ $state == owned ]] && loopback_only && health || { err 'loopback listener, readiness or private Serve mapping has drifted'; return 1; }
     elif [[ $running == no ]]; then
@@ -203,7 +222,7 @@ inspect_ports() {
         # For reconciliation of a running service, its mapping may be missing.
         loopback_only || { err 'unexpected listener on :8787'; return 1; }
     fi
-    printf 'Tailscale: %s; Serve :8443: %s\n' "$dns" "$state"
+    printf 'Tailscale: %s; Serve :%s: %s\n' "$dns" "$port" "$state"
 }
 
 # Journal current version $1, candidate $2, and previous version $3 for rollback.
@@ -268,18 +287,22 @@ recover() {
 }
 # Activate version $1 with policy $2 and optional config snapshot $3.
 activate() {
-    local new=$1 policy=$2 restore_config=${3:-} old prev
-    old=$(pointer current) && prev=$(pointer previous) && check_units && safe_serve_state >/dev/null || return 1
+    local new=$1 policy=$2 restore_config=${3:-} old prev port binary=$ROOT/releases/$1/tail-wake
+    old=$(pointer current) && prev=$(pointer previous) && check_units || return 1
     if [[ -n $restore_config ]]; then
         # The snapshot is root-private. Expose a temporary read-only copy to the service user for validation.
         local validation_file
         validation_file=$(mktemp "$ROOT/.validate.XXXXXXXX") || return 1
         if ! { cp -- "$restore_config" "$validation_file" && chown "root:$IDENT" "$validation_file" && chmod 0640 "$validation_file" &&
-            validate_binary "$ROOT/releases/$new/tail-wake" "$new" "$validation_file"; }; then rm -f -- "$validation_file"; return 1; fi
+            validate_binary "$binary" "$new" "$validation_file" && port=$(config_serve_port "$binary" "$validation_file"); }; then
+            rm -f -- "$validation_file"
+            return 1
+        fi
         rm -f -- "$validation_file" || return 1
     else
-        validate_binary "$ROOT/releases/$new/tail-wake" "$new" "$ROOT/hosts.toml" || return 1
+        validate_binary "$binary" "$new" "$ROOT/hosts.toml" && port=$(config_serve_port "$binary" "$ROOT/hosts.toml") || return 1
     fi
+    safe_serve_state "$port" >/dev/null || return 1
     # Reconcile an unchanged release without replacing its rollback snapshot.
     if [[ $old == "$new" && -z $restore_config ]]; then
         units_ready && { { ctl is-active --quiet "$MAIN" && private_ready; } || restart_main; } && write_state "$STATE/policy" "$policy"
@@ -337,7 +360,7 @@ route_check() {
 }
 # Inspect install health and, with --route ADDRESS, its broadcast route.
 do_check() {
-    local running=no current policy
+    local current policy port dns
     if [[ $# != 0 ]]; then [[ $# == 2 && $1 == --route ]] || invalid; route_check "$2" || return 1; fi
     check_units || return 1
     if [[ -f $STATE/approved ]]; then
@@ -353,14 +376,28 @@ do_check() {
             ctl is-active --quiet "$MAIN" && ctl is-active --quiet "$TIMER" || { err 'one or more owned units are missing, disabled or not running'; return 1; }
         main_matches_current || { err 'running executable does not match the selected release'; return 1; }
         active_config_matches || { err 'active configuration differs from hosts.toml; run manage.sh repair'; return 1; }
-        running=yes
+        port=$(config_serve_port "$ROOT/current/tail-wake" "$ROOT/hosts.toml") && inspect_ports yes "$port" || return 1
+    else
+        dns=$(tailscale_domain) || { err 'Tailscale login, MagicDNS or tailnet HTTPS unavailable'; return 1; }
+        printf 'Tailscale: %s; Serve port will be checked at install\n' "$dns"
     fi
-    inspect_ports "$running" || return 1
     timeout 3 ip -4 route show scope link
+}
+# Resolve the owned HTTPS port for inspection and removal.
+managed_port() {
+    local frontend
+    frontend=$(recorded_frontend) || return 1
+    if [[ -n $frontend ]]; then
+        printf '%s\n' "${frontend##*:}"
+    elif [[ -x $ROOT/current/tail-wake ]]; then
+        config_serve_port "$ROOT/current/tail-wake" "$ROOT/hosts.toml"
+    else
+        printf '%s\n' "$DEFAULT_SERVE_PORT"
+    fi
 }
 # Report the selected release, systemd state, and recent logs.
 do_status() {
-    local installed previous policy executable running dns state
+    local installed previous policy executable running dns state port
     installed=$(pointer current) || installed=invalid
     previous=$(pointer previous) || previous=invalid
     policy=none
@@ -379,8 +416,9 @@ do_status() {
     printf 'Loopback listeners on :8787:\n'; listener_port 8787 || :
     if health; then printf 'Loopback health: ready\n'; else printf 'Loopback health: unavailable\n'; fi
     dns=$(tailscale_domain) || dns=unavailable
-    state=$(serve_state "$dns") || state=unknown
-    printf 'Tailscale: %s; Serve :8443: %s\n' "$dns" "$state"
+    port=$(managed_port) || port=unknown
+    state=$(serve_state "$port" "$dns") || state=unknown
+    printf 'Tailscale: %s; Serve :%s: %s\n' "$dns" "$port" "$state"
     timeout 5 journalctl --no-pager -n 15 -u "$MAIN" -u "$REPAIR" -u "$TIMER" || :
 }
 
@@ -432,7 +470,6 @@ if [[ $command == install ]]; then
     done
     lock_ops
     check_units
-    bootstrap "$src"
     recover restart
     current=$(pointer current)
     if [[ -f $STATE/approved && -n $current && $current != "$version" ]]; then err 'use update --version from the verified target bundle or rollback'; exit 1; fi
@@ -441,7 +478,6 @@ if [[ $command == install ]]; then
         [[ -f $STATE/unit-owner && -n $current ]] || { err 'an unowned main unit is active'; exit 1; }
         running=reconcile
     fi
-    inspect_ports "$running"
     if [[ $selection == channel || -n $key ]]; then trust_key "$key"; fi
     if [[ -n $test_base ]]; then
         if [[ -f $STATE/test-release-base ]]; then [[ $(<"$STATE/test-release-base") == "$test_base" ]] || invalid
@@ -456,7 +492,8 @@ if [[ $command == install ]]; then
     else
         [[ -n $config && -f $config ]] || { err 'provide --config FILE or pre-place /data/tail-wake/hosts.toml'; exit 1; }
     fi
-    set_config "$config" "$ROOT/releases/$version/tail-wake" "$version"
+    set_config "$config" "$ROOT/releases/$version/tail-wake" "$version" "$running"
+    bootstrap "$src"
     write_state "$STATE/unit-owner" yes
     write_state "$STATE/approved" yes
     policy=pin:$version
@@ -478,6 +515,8 @@ case $command in
         recover restart
         current=$(pointer current); [[ -n $current ]] || { err 'no installed release to repair'; exit 1; }
         validate_binary "$ROOT/current/tail-wake" "$current" "$ROOT/hosts.toml"
+        port=$(config_serve_port "$ROOT/current/tail-wake" "$ROOT/hosts.toml")
+        check_port_change "$port"
         units_ready
         if ! { ctl is-active --quiet "$MAIN" && private_ready; }; then restart_main; fi
         # Manual repair never downloads; only scheduled maintenance follows a channel.
@@ -525,7 +564,8 @@ case $command in
         [[ $# == 0 || ( $# == 1 && $1 == --purge ) ]] || invalid
         purge=${1:-}
         check_units
-        state=$(serve_state)
+        port=$(managed_port)
+        state=$(serve_state "$port")
         [[ $state != conflict ]] || { err 'foreign Serve/Funnel mapping for this service; refusing uninstall'; exit 1; }
         if [[ -f $UNITS/$MAIN ]] || ctl is-active --quiet "$MAIN"; then ctl stop "$MAIN"; fi
         "$BOOT/serve" remove

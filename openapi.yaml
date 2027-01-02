@@ -8,12 +8,15 @@ info:
     The API does not issue credentials. For an alias with `allowed_users`, Serve must
     supply an allowed user identity. Clients should not send `Tailscale-User-Login`.
 servers:
-  - url: https://{gateway}:8443
+  - url: https://{gateway}:{port}
     description: Private Tailscale Serve endpoint
     variables:
       gateway:
         default: ucg-fiber.example.ts.net
         description: The hostname shown by `tailscale serve status`.
+      port:
+        default: '8443'
+        description: The HTTPS port configured by `serve_port`.
 paths:
   /healthz:
     get:

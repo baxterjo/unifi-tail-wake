@@ -14,7 +14,7 @@ TARGET=aarch64-unknown-linux-gnu
 REPO=https://github.com/baxterjo/unifi-tail-wake/releases/download
 VERSION_RE='v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})'
 IDENT=tail-wake
-PORT=8443
+DEFAULT_SERVE_PORT=8443
 PROXY=http://127.0.0.1:8787
 
 # Print a diagnostic ($*) to stderr and return failure.
@@ -110,6 +110,17 @@ identity() {
     p=$(getent passwd "$IDENT") && g=$(getent group "$IDENT") || return 1
     [[ $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[1-9][0-9]*$ && $p == "$IDENT":*:"$uid:$gid:Tail Wake:/nonexistent:"*/nologin && $g == "$IDENT":*:"$gid:" && $(id -G "$IDENT") == "$gid" ]]
 }
+# Accept only a canonical TCP port distinct from the private backend.
+valid_serve_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 && $1 != 8787 )); }
+
+# Read the validated Serve port from binary $1 and config file $2.
+config_serve_port() {
+    local port
+    port=$(timeout 8 runuser -u "$IDENT" -- "$1" --config "$2" --print-serve-port) || return 1
+    valid_serve_port "$port" || { err 'invalid Serve port reported by the release'; return 1; }
+    printf '%s\n' "$port"
+}
+
 # List TCP listeners whose local port is $1.
 listener_port() { timeout 3 ss -H -ltn "sport = :$1"; }
 # Check that the only listener on the backend port binds IPv4 loopback.
@@ -129,17 +140,25 @@ tailscale_domain() {
         | select(any(.CertDomains[]?; ascii_downcase | sub("\\.$"; "") == $dns)) | $dns
     ' <<< "$status"
 }
-# Classify Serve ownership for optional DNS name $1, including pending creations.
-serve_state() {
-    local owner='' json dns=${1:-} state marker=$STATE/serve-owner
+# Read and validate the owned or pending HTTPS frontend, if recorded.
+recorded_frontend() {
+    local owner marker=$STATE/serve-owner
     if [[ -f $STATE/serve-pending ]]; then marker=$STATE/serve-pending; fi
-    if [[ -f $marker ]]; then
-        read -r owner < "$marker" || return 1
-        [[ $owner =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+:8443$ ]] || return 1
-        if [[ -n $dns && $owner != "$dns:$PORT" ]]; then printf 'conflict\n'; return; fi
+    [[ -f $marker ]] || return 0
+    read -r owner < "$marker" && [[ $owner =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+:[0-9]+$ ]] &&
+        valid_serve_port "${owner##*:}" || return 1
+    printf '%s\n' "$owner"
+}
+
+# Classify ownership for HTTPS port $1 and optional DNS name $2.
+serve_state() {
+    local port=$1 dns=${2:-} owner json state
+    valid_serve_port "$port" && owner=$(recorded_frontend) || return 1
+    if [[ -n $owner && ( ${owner##*:} != "$port" || ( -n $dns && $owner != "$dns:$port" ) ) ]]; then
+        printf 'conflict\n'; return
     fi
     json=$(timeout 3 tailscale serve status --json) || return 1
-    state=$(jq -er --arg port "$PORT" --arg hp "$owner" --arg proxy "$PROXY" '
+    state=$(jq -er --arg port "$port" --arg hp "$owner" --arg proxy "$PROXY" '
         def on_port: endswith(":" + $port);
         def at_port($obj): ($obj // {} | keys | any(on_port));
         def uses_port:

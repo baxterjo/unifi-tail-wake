@@ -1,4 +1,4 @@
-use std::{error::Error, net::SocketAddr, path::PathBuf};
+use std::{error::Error, net::Ipv4Addr, path::PathBuf};
 
 use clap::Parser;
 use tail_wake::{
@@ -8,7 +8,6 @@ use tail_wake::{
     outbound::udp::LanSender,
 };
 
-const LISTEN: &str = "127.0.0.1:8787";
 const CONFIG: &str = "/data/tail-wake/hosts.toml";
 
 #[derive(Parser)]
@@ -23,8 +22,12 @@ struct Cli {
     config: PathBuf,
 
     /// Validate the config and exit without opening a listener.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "print_serve_port")]
     check_config: bool,
+
+    /// Print the configured Tailscale Serve HTTPS port and exit.
+    #[arg(long)]
+    print_serve_port: bool,
 }
 
 /// Parses CLI options and starts the loopback service unless validating config.
@@ -32,17 +35,22 @@ struct Cli {
 async fn main() -> Result<(), Box<dyn Error>> {
     // Parse arguments and validate the config before opening sockets.
     let cli = Cli::parse();
-    let hosts = config::load(&cli.config)?;
+    let config = config::load(&cli.config)?;
     if cli.check_config {
-        println!("configuration valid ({} hosts)", hosts.len());
+        println!("configuration valid ({} hosts)", config.hosts.len());
+        return Ok(());
+    }
+    if cli.print_serve_port {
+        println!("{}", config.serve_port);
         return Ok(());
     }
     tracing_subscriber::fmt().with_ansi(false).init();
-    let listener = tokio::net::TcpListener::bind(LISTEN.parse::<SocketAddr>()?).await?;
-    tracing::info!(address = LISTEN, hosts = hosts.len(), "listening");
+    let listener =
+        tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, config::BACKEND_PORT)).await?;
+    tracing::info!(address = %listener.local_addr()?, serve_port = config.serve_port, hosts = config.hosts.len(), "listening");
     axum::serve(
         listener,
-        http::router(Service::new(hosts, LanSender, MonotonicClock)),
+        http::router(Service::new(config.hosts, LanSender, MonotonicClock)),
     )
     .with_graceful_shutdown(shutdown())
     .await?;

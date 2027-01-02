@@ -9,12 +9,15 @@ exec 8> "$STATE/serve.lock"
 flock -w 8 8
 # Remove only the exact private mapping owned by this installation.
 if [[ $1 == remove ]]; then
-    state=$(serve_state)
+    frontend=$(recorded_frontend) || exit 1
+    [[ -n $frontend ]] || exit 0
+    port=${frontend##*:}
+    state=$(serve_state "$port")
     case $state in
-        conflict) err 'refusing teardown: ambiguous or foreign Serve/Funnel mapping on :8443'; exit 1 ;;
+        conflict) err "refusing teardown: ambiguous or foreign Serve/Funnel mapping on :$port"; exit 1 ;;
         owned)
-            timeout 6 tailscale serve --https=8443 off </dev/null
-            [[ $(serve_state) == absent ]] || { err 'cannot confirm Serve endpoint removal'; exit 1; } ;;
+            timeout 6 tailscale serve --https="$port" off </dev/null
+            [[ $(serve_state "$port") == absent ]] || { err 'cannot confirm Serve endpoint removal'; exit 1; } ;;
     esac
     rm -f -- "$STATE/serve-owner" "$STATE/serve-pending"
     exit 0
@@ -32,30 +35,33 @@ snapshot_config() {
     fi
 }
 
-# Check every frontend before permitting the backend to listen.
-dns=$(wait_for 5 tailscale_domain) || { err 'Tailscale not ready: check login, MagicDNS and tailnet HTTPS'; exit 1; }
-state=$(serve_state "$dns") || { err 'unreadable Serve/Funnel state'; exit 1; }
-case $state in
-    owned) ;;
-    absent)
-        sockets=$(listener_port "$PORT")
-        [[ -z $sockets ]] || { err 'kernel listener already on :8443'; exit 1; } ;;
-    *) err 'refusing conflicting Serve/Funnel configuration'; exit 1 ;;
-esac
+# Use one immutable config snapshot for both startup phases.
 if [[ $1 == prepare ]]; then
     sockets=$(listener_port 8787)
     [[ -z $sockets ]] || { err 'kernel listener already on :8787'; exit 1; }
     snapshot_config
-    exit
 fi
+port=$(config_serve_port "$ROOT/current/tail-wake" "$ROOT/active-hosts.toml")
+
+# Check every frontend before permitting the backend to listen.
+dns=$(wait_for 5 tailscale_domain) || { err 'Tailscale not ready: check login, MagicDNS and tailnet HTTPS'; exit 1; }
+state=$(serve_state "$port" "$dns") || { err 'unreadable Serve/Funnel state'; exit 1; }
+case $state in
+    owned) ;;
+    absent)
+        sockets=$(listener_port "$port")
+        [[ -z $sockets ]] || { err "kernel listener already on :$port"; exit 1; } ;;
+    *) err 'refusing conflicting Serve/Funnel configuration'; exit 1 ;;
+esac
+if [[ $1 == prepare ]]; then exit 0; fi
 
 # Journal a successful creation before verifying the exact mapping.
 if ! wait_for 4 health || ! loopback_only; then
     err 'listener is not loopback-only and ready on :8787'; exit 1
 fi
 if [[ $state == absent ]]; then
-    timeout 6 tailscale serve --bg --https=8443 "$PROXY" </dev/null
-    write_state "$STATE/serve-pending" "$dns:$PORT"
-    [[ $(serve_state "$dns") == owned ]] || { err 'cannot confirm exact private Serve mapping'; exit 1; }
+    timeout 6 tailscale serve --bg --https="$port" "$PROXY" </dev/null
+    write_state "$STATE/serve-pending" "$dns:$port"
+    [[ $(serve_state "$port" "$dns") == owned ]] || { err 'cannot confirm exact private Serve mapping'; exit 1; }
 fi
 if [[ -f $STATE/serve-pending ]]; then mv -fT -- "$STATE/serve-pending" "$STATE/serve-owner"; fi

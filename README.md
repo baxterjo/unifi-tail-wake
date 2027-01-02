@@ -7,13 +7,14 @@ The PC doesn’t need Tailscale, and you don’t need to expose an Internet port
 ## Before you install
 
 - Enable Wake-on-LAN on each target PC and test it from the same LAN first.
-- Set up Tailscale on the gateway with MagicDNS and HTTPS enabled. Leave TCP port `8443` free for Tail Wake.
+- Set up Tailscale on the gateway with MagicDNS and HTTPS enabled. Choose a free TCP port for Tail Wake; the default is `8443`.
 - Make sure the gateway has an interface on each target subnet and you have admin access for setup.
 
 ## Set up Tailscale access
 
-Before installing, allow only your chosen devices to reach the gateway on TCP `8443`.
-For example, merge these entries into your tailnet policy using the devices’ **Tailscale** IPs:
+Before installing, allow only your chosen devices to reach the gateway on your chosen TCP port.
+This example uses `8443`; replace it if you choose another port.
+Use the devices’ **Tailscale** IPs in the policy:
 
 ```json
 {
@@ -48,6 +49,7 @@ Test with an approved and an unapproved device, and don’t enable Funnel for th
 2. Transfer the archive and checksum to the gateway, recheck with `sha256sum -c SHA256SUMS`, and unpack it.
    Enter the extracted directory without renaming it.
    Copy [`examples/hosts.toml`](examples/hosts.toml) and set each host’s alias, MAC, subnet, and broadcast address.
+   Set `serve_port` at the top of the file, before any `[[hosts]]` section. For example, use `serve_port = 9443` if `8443` is taken.
    For example, the broadcast for `192.168.4.0/24` is `192.168.4.255`.
    Leave `allowed_users` unset to let any approved tailnet device wake that host, or set it to restrict that host to named Tailscale users.
    Tagged devices don’t carry a user identity and can’t wake a user-restricted host.
@@ -70,7 +72,7 @@ Test with an approved and an unapproved device, and don’t enable Funnel for th
 
 ## Wake a host
 
-Use the HTTPS hostname from `tailscale serve status` and the host alias from your config:
+Use the HTTPS hostname and port from `tailscale serve status` and the host alias from your config:
 
 ```sh
 curl --fail-with-body --max-time 5 -X POST -H 'X-Wake: 1' \
@@ -85,7 +87,8 @@ See [openapi.yaml](openapi.yaml) for the full API contract.
 
 Run `/data/tail-wake/manage.sh status` or `/data/tail-wake/manage.sh check` as root to inspect the service without waking a host.
 Recovery runs on boot and on a daily timer; only channel installs check for updates.
-After editing `/data/tail-wake/hosts.toml`, run `/data/tail-wake/manage.sh repair` to apply it immediately.
+After editing host settings in `/data/tail-wake/hosts.toml`, run `/data/tail-wake/manage.sh repair` to apply them immediately.
+To change an installed Serve port, uninstall without `--purge`, update `serve_port` and your tailnet grant, then reinstall using the retained config.
 For startup failures, check `journalctl -b -u tail-wake.service -u tail-wake-repair.service`.
 If the service sends a packet but the PC stays asleep, recheck same-LAN wake and the host’s configured MAC and subnet.
 

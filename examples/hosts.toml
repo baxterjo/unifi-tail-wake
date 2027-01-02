@@ -1,3 +1,6 @@
+# Private Tailscale Serve HTTPS port. Pick an unused port on your gateway.
+serve_port = 8443
+
 # Host aliases are URL path components. Copy and edit before installing.
 [[hosts]]
 alias = "cachyos"

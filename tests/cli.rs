@@ -27,3 +27,17 @@ fn config_check_exits_after_validation() {
     assert!(output.status.success());
     assert_eq!(output.stdout, b"configuration valid (1 hosts)\n");
 }
+
+/// Checks the numeric output used by the systemd helper.
+#[test]
+fn print_serve_port_matches_helper_contract() {
+    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hosts.toml");
+    let output = Command::new(env!("CARGO_BIN_EXE_tail-wake"))
+        .arg("--config")
+        .arg(config)
+        .arg("--print-serve-port")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"8443\n");
+}
