@@ -67,14 +67,25 @@ case ${0##*/} in
     curl)
         case ${*: -1} in
             "$proxy/healthz") [[ -f $m/active ]] && printf '204' ;;
-            *)
-                # Production fetch uses -o after the URL. Permit only our file fixture.
-                for arg; do
-                    case $arg in
-                        file:///mock-tail-wake/repo/*) printf '%s\n' "$arg" >> "$m/requests"; exec /usr/bin/curl "$@" ;;
-                    esac
-                done
-                printf 'mock refuses network requests\n' >&2; exit 97 ;;
+            https://github.com/baxterjo/unifi-tail-wake/releases/*)
+                # Match production URLs but serve only the local signed fixture.
+                url=${*: -1}
+                case $url in
+                    */releases/latest/download/channel-stable.txt|*/releases/latest/download/channel-stable.txt.sig)
+                        asset=$m/repo/stable/${url##*/} ;;
+                    */releases/download/v*/tail-wake-*.tar.gz) asset=$m/repo/${url#*/releases/download/} ;;
+                    *) exit 97 ;;
+                esac
+                printf '%s\n' "$url" >> "$m/requests"
+                while [[ $# -gt 1 && $1 != -o ]]; do shift; done
+                [[ $# == 3 && $1 == -o && -f $asset ]] || exit 22
+                if [[ -f $m/interrupt-download && $asset == *.tar.gz ]]; then
+                    head -c 32 "$asset" > "$2"
+                    exit 18
+                fi
+                cp -- "$asset" "$2" ;;
+            file:///mock-tail-wake/repo/*) printf '%s\n' "${*: -1}" >> "$m/requests"; exec /usr/bin/curl "$@" ;;
+            *) printf 'mock refuses network requests\n' >&2; exit 97 ;;
         esac ;;
     ss)
         case $* in

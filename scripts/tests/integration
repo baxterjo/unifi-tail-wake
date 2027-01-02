@@ -100,6 +100,93 @@ make_release "$c"
 make_release "$d"
 make_release "$e"
 
+# Check the embedded key, then substitute the disposable fixture key.
+bash -c 'source "$1"; bootstrap_public_key' _ "$repo/install.sh" | cmp - "$repo/keys/channel-public.pem"
+cp -- "$repo/install.sh" "$m/install.sh"
+chmod 0755 "$m/install.sh"
+awk -v key="$m/public.pem" '
+    /^-----BEGIN PUBLIC KEY-----$/ {while ((getline line < key) > 0) print line; skip=1}
+    /^-----END PUBLIC KEY-----$/ {skip=0; next}
+    !skip {print}
+' "$m/install.sh" > "$m/fixture-install.sh"
+mkdir -p "$m/download" "$m/repo/$a"
+download_top=$(name "$a")
+fixture=$m/download/$download_top
+cp -R -- "$initial" "$fixture"
+# A marker proves whether the downloaded bundle's entry point ran.
+awk 'NR==2 {print "touch /mock-tail-wake/bundle-ran"} {print}' "$initial/install.sh" > "$fixture/install.sh"
+download_asset=$m/repo/$a/$download_top.tar.gz
+tar -czf "$download_asset" -C "$m/download" "$download_top"
+cp "$download_asset" "$m/download-good.tar.gz"
+manifest "$a"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null |
+    openssl pkey -pubout -out "$m/wrong.pem"
+download=("$m/install.sh" --download --channel stable --config "$m/config" --confirm-tailnet-policy --trust-key)
+
+# Verify failures leave no bundled execution or gateway state behind.
+no_download_changes() {
+    [[ ! -e $m/bundle-ran && ! -e $root && ! -e $m/active && ! -e $m/timer && ! -s $m/restarts ]] || fail 'download changed gateway state'
+    [[ -z $(find "$units" -name 'tail-wake*' -print -quit) ]] || fail 'download wrote systemd units'
+    [[ -z $(find /data -maxdepth 1 -name '.tail-wake-download.*' -print -quit) ]] || fail 'download workspace leaked'
+    if getent passwd tail-wake >/dev/null || getent group tail-wake >/dev/null; then fail 'download created service identity'; fi
+    no_serve_changes 0
+    cmp <(jq -S . "$m/unrelated.json") <(jq -S . "$m/serve.json")
+}
+reject 'confirm-tailnet-policy' bash -s < "$m/fixture-install.sh"
+[[ ! -s $m/requests ]] || fail 'downloaded before tailnet policy confirmation'
+no_download_changes
+reject 'invalid channel signature' "${download[@]}" "$m/wrong.pem"
+no_download_changes
+printf 'tampered manifest\n' >> "$m/repo/stable/channel-stable.txt"
+reject 'invalid channel signature' "${download[@]}" "$m/public.pem"
+no_download_changes
+if grep -q '\.tar\.gz$' "$m/requests"; then fail 'fetched archive before manifest authentication'; fi
+manifest "$a"
+printf 'tampered archive\n' >> "$download_asset"
+reject 'SHA256 mismatch' "${download[@]}" "$m/public.pem"
+no_download_changes
+cp "$m/download-good.tar.gz" "$download_asset"
+touch "$m/interrupt-download"
+reject 'release archive unavailable' "${download[@]}" "$m/public.pem"
+rm "$m/interrupt-download"
+no_download_changes
+
+# Even signed archives must have safe paths and required members.
+ln -s /etc/passwd "$fixture/examples/link"
+tar -czf "$download_asset" -C "$m/download" "$download_top"
+manifest "$a"
+reject 'unsafe release archive members' "${download[@]}" "$m/public.pem"
+no_download_changes
+rm "$fixture/examples/link" "$fixture/README.md"
+tar -czf "$download_asset" -C "$m/download" "$download_top"
+manifest "$a"
+reject 'incomplete release archive layout' "${download[@]}" "$m/public.pem"
+no_download_changes
+
+# Install from stdin using the embedded key and default config location.
+cp "$m/download-good.tar.gz" "$download_asset"
+manifest "$a"
+[[ ! -e /root/hosts.toml && ! -L /root/hosts.toml ]]
+cp "$m/config" /root/hosts.toml
+bash -s -- --confirm-tailnet-policy < "$m/fixture-install.sh"
+rm /root/hosts.toml
+selected "$a"; no_serve_changes 1
+[[ -f $m/bundle-ran && $(<"$root/state/policy") == channel:stable ]]
+cmp "$m/config" "$root/hosts.toml"
+cmp "$m/public.pem" "$root/channel-public.pem"
+reject 'refusing to replace the installed trust key' "${download[@]}" "$m/wrong.pem"
+# The already enrolled key and config take precedence over bootstrap defaults.
+"$m/install.sh" --download --confirm-tailnet-policy
+cmp "$m/public.pem" "$root/channel-public.pem"
+cmp "$m/config" "$root/hosts.toml"
+no_serve_changes 1
+"$root/manage.sh" check
+"$root/manage.sh" uninstall --purge
+rm "$m/bundle-ran" "$m/repo/stable/"channel-stable.txt{,.sig}
+: > "$m/serve-writes"; : > "$m/requests"; : > "$m/restarts"
+no_download_changes
+printf 'Signed download installation tests passed.\n'
+
 "$initial/manage.sh" check --route 192.0.2.255
 reject 'no directly attached broadcast route' "$initial/manage.sh" check --route 198.51.100.255
 install_pin=("$initial/install.sh" --version "$a" --config "$m/config" --confirm-tailnet-policy)
