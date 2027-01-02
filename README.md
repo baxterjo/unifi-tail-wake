@@ -12,24 +12,48 @@ The PC doesn’t need Tailscale, and you don’t need to expose an Internet port
 
 ## Set up Tailscale access
 
-Before installing, allow only your chosen devices to reach the gateway on your chosen TCP port.
-This example uses `8443`; replace it if you choose another port.
-Use the devices’ **Tailscale** IPs in the policy:
+Tag only the UCG Fiber as `tag:wake-gateway`; keep your iPhone and MacBook signed in as your regular Tailscale user.
+This policy allows broad access to user-owned tailnet devices, including new ones.
+Only iOS and macOS devices signed in as your account can reach the tagged gateway, and only on Tail Wake’s HTTPS port.
+No per-device IP list is needed.
+
+In **Access controls**, add the `tagOwners` entry below and save it without changing the grants yet.
+In **Machines → Cloud Gateway Fiber → Edit tags**, apply `tag:wake-gateway` to the gateway only.
+
+Get your login from a user-owned client, then merge the rest of this example into your policy:
+
+```sh
+tailscale status --json | jq -r '.User[(.Self.UserID | tostring)].LoginName'
+```
 
 ```json
 {
-  "hosts": {
-    "wake-macbook": "100.64.10.20",
-    "wake-gateway": "100.64.10.30"
+  "tagOwners": {"tag:wake-gateway": []},
+  "postures": {
+    "posture:wake-apple": {
+      "assertions": ["node:os IN ['ios', 'macos']"]
+    }
   },
   "grants": [
-    {"src": ["wake-macbook"], "dst": ["wake-gateway"], "ip": ["tcp:8443"]}
+    {
+      "src": ["autogroup:member", "tag:wake-gateway"],
+      "dst": ["autogroup:member"],
+      "ip": ["*"]
+    },
+    {
+      "src": ["YOUR-TAILSCALE-LOGIN"],
+      "srcPosture": ["posture:wake-apple"],
+      "dst": ["tag:wake-gateway"],
+      "ip": ["tcp:9443"]
+    }
   ]
 }
 ```
 
-Narrow any existing rule that already grants wider access to that port.
-Test with an approved and an unapproved device, and don’t enable Funnel for the wake endpoint.
+Replace `YOUR-TAILSCALE-LOGIN` and use the same port here as `serve_port` in `hosts.toml`.
+Remove the old allow-all rule and any other grant or legacy ACL that gives wider access to the gateway. Rules are additive.
+Verify `/healthz` returns `204` from your MacBook and is unreachable from an unapproved device.
+Don’t enable Funnel for the wake endpoint.
 
 ## Install on the gateway
 
@@ -76,7 +100,7 @@ Use the HTTPS hostname and port from `tailscale serve status` and the host alias
 
 ```sh
 curl --fail-with-body --max-time 5 -X POST -H 'X-Wake: 1' \
-  'https://ucg-fiber.example.ts.net:8443/v1/wake/cachyos'
+  'https://ucg-fiber.example.ts.net:9443/v1/wake/cachyos'
 ```
 
 `sent` means the gateway accepted the packet for sending, not that the PC woke.
