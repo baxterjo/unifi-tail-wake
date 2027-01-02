@@ -15,7 +15,7 @@ servers:
         default: ucg-fiber.example.ts.net
         description: The hostname shown by `tailscale serve status`.
       port:
-        default: '8443'
+        default: "8443"
         description: The HTTPS port configured by `serve_port`.
 paths:
   /healthz:
@@ -23,13 +23,13 @@ paths:
       operationId: getLiveness
       summary: Check that the HTTP listener responds
       responses:
-        '204':
+        "204":
           description: The listener is responding. No magic packet was sent.
     head:
       operationId: headLiveness
       summary: Check liveness without a response body
       responses:
-        '204':
+        "204":
           description: The listener is responding. No magic packet was sent.
   /v1/wake/{alias}:
     post:
@@ -45,7 +45,7 @@ paths:
           required: true
           description: Configured host alias. It starts with a letter and ends with a letter or digit.
           schema:
-            $ref: '#/components/schemas/HostAlias'
+            $ref: "#/components/schemas/HostAlias"
           example: cachyos
         - name: X-Wake
           in: header
@@ -53,29 +53,29 @@ paths:
           description: Send exactly one instance of this header. It is not a credential.
           schema:
             type: string
-            const: '1'
+            const: "1"
       responses:
-        '200':
+        "200":
           description: The gateway accepted the magic packet for sending.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/WakeResult'
+                $ref: "#/components/schemas/WakeResult"
               example:
                 status: sent
                 alias: cachyos
-        '400':
+        "400":
           description: Invalid alias syntax, wake header, request body, or query string.
           content:
             text/plain:
               schema:
                 type: string
                 const: invalid wake request
-        '403':
+        "403":
           description: The alias requires a Serve user identity and the caller does not satisfy that policy.
-        '404':
+        "404":
           description: No host is configured for this alias.
-        '429':
+        "429":
           description: The per-host cooldown or global send limit is active.
           headers:
             Retry-After:
@@ -84,7 +84,7 @@ paths:
               schema:
                 type: integer
                 minimum: 1
-        '503':
+        "503":
           description: The gateway could not send the magic packet onto the target LAN.
 components:
   schemas:
@@ -92,7 +92,7 @@ components:
       type: string
       minLength: 1
       maxLength: 48
-      pattern: '^[a-z]([a-z0-9-]*[a-z0-9])?$'
+      pattern: "^[a-z]([a-z0-9-]*[a-z0-9])?$"
     WakeResult:
       type: object
       additionalProperties: false
@@ -102,4 +102,4 @@ components:
           type: string
           const: sent
         alias:
-          $ref: '#/components/schemas/HostAlias'
+          $ref: "#/components/schemas/HostAlias"
