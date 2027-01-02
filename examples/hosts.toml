@@ -1,0 +1,14 @@
+# Private Tailscale Serve HTTPS port. Pick an unused port on your gateway.
+serve_port = 8443
+
+# Host aliases are URL path components. Copy and edit before installing.
+[[hosts]]
+alias = "cachyos"
+mac = "02:12:34:56:78:9a" # Example only; replace with the target MAC.
+subnet = "192.168.1.0/24"
+broadcast = "192.168.1.255"
+port = 9
+# If more than one interface matches the subnet, set the actual gateway interface.
+# interface = "br0"
+# Omit the user list to allow every caller who can reach the Serve port.
+# allowed_users = ["operator@example.com"]

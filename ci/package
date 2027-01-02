@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Derive the archive name from the compiled binary version.
+binary=${1:?usage: ci/package PATH-TO-TAIL-WAKE [OUTPUT-DIR]}
+output=${2:-dist}
+version=$("$binary" --version)
+[[ $version =~ ^tail-wake\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo 'unexpected binary version' >&2; exit 1; }
+version=${BASH_REMATCH[1]}
+target=aarch64-unknown-linux-gnu
+name=tail-wake-v$version-$target
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p -- "$stage/$name" "$output"
+# Stage the release payload with deterministic archive metadata.
+install -m 0755 "$binary" "$stage/$name/tail-wake"
+cp -R -- install.sh manage.sh scripts packaging examples README.md openapi.yaml LICENSE "$stage/$name/"
+rm -rf -- "$stage/$name/scripts/tests"
+tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \
+    -czf "$output/$name.tar.gz" -C "$stage" "$name"

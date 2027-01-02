@@ -1,0 +1,10 @@
+ARG TEST_IMAGE=debian:12-slim
+FROM ${TEST_IMAGE}
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      bash ca-certificates curl iproute2 jq openssl passwd python3 systemd util-linux \
+ && rm -rf /var/lib/apt/lists/* \
+ && install -d -m 0755 /data
+ENV container=docker
+STOPSIGNAL SIGRTMIN+3
+CMD ["/lib/systemd/systemd"]

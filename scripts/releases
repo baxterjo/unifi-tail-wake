@@ -1,0 +1,106 @@
+#!/bin/bash
+# Sourced by ops. Release and trust data are never sourced as shell code.
+# shellcheck shell=bash disable=SC2015
+# Print the archive's top-level name for version $1 and the release target.
+asset_name() { printf 'tail-wake-%s-%s\n' "$1" "$TARGET"; }
+# Check directory $1 for the expected release files and no special entries.
+bundle_layout() {
+    local src=$1 bad file
+    [[ -d $src && ! -L $src && -x $src/tail-wake && -f $src/README.md && -d $src/examples ]] || return 1
+    [[ -x $src/install.sh && -x $src/manage.sh ]] || return 1
+    for file in scripts/lib scripts/serve scripts/releases \
+        "packaging/systemd/$MAIN" "packaging/systemd/$REPAIR" "packaging/systemd/$TIMER"; do
+        [[ -f $src/$file ]] || return 1
+    done
+    bad=$(find "$src" ! -type f ! -type d -print -quit) && [[ -z $bad ]]
+}
+# Verify that binary $1 can run as the service user and reports tag $2.
+validate_version() {
+    local bin=$1 version=$2 reported
+    reported=$(timeout 8 runuser -u "$IDENT" -- "$bin" --version) || { err 'cannot execute release as the service user (check ABI and permissions)'; return 1; }
+    [[ $reported == "tail-wake ${version#v}" ]] || { err "binary version mismatch (expected $version)"; return 1; }
+}
+# Check binary $1 against tag $2 and validate config file $3 unprivileged.
+validate_binary() {
+    validate_version "$1" "$2" && timeout 8 runuser -u "$IDENT" -- "$1" --config "$3" --check-config
+}
+# Stage bundle directory $1 as version $2 without overwriting different content.
+stage_bundle() {
+    local src=$1 version=$2 dst=$ROOT/releases/$2 stage
+    bundle_layout "$src" || { err 'invalid bundle layout (regular files and directories only)'; return 1; }
+    if [[ -e $dst || -L $dst ]]; then
+        [[ -d $dst && ! -L $dst ]] || { err "unsafe release path: $dst"; return 1; }
+        # Never rebind an installed version to different bytes, even on explicit update.
+        timeout 15 diff -qr -- "$src" "$dst" >/dev/null || { err "$version is already installed with different contents"; return 1; }
+        validate_version "$dst/tail-wake" "$version"
+    else
+        stage=$(mktemp -d "$ROOT/releases/.stage.XXXXXXXX") || return 1
+        if ! { cp -R -- "$src/." "$stage" && chmod -R a-s,a-t,go-w,a+rX -- "$stage" &&
+            chown -R root:root -- "$stage" && chmod 0755 "$stage" "$stage/tail-wake" &&
+            validate_version "$stage/tail-wake" "$version" && mv -T -- "$stage" "$dst"; }; then
+            rm -rf -- "$stage"
+            return 1
+        fi
+    fi
+}
+# Verify the pinned public key or enroll the supplied public PEM path $1.
+trust_key() {
+    local key=$1
+    channel_tools || return 1
+    if [[ -n $key ]]; then
+        [[ -f $key ]] && timeout 5 openssl pkey -pubin -in "$key" -noout </dev/null || { err 'expected a readable public PEM'; return 1; }
+        if [[ -e $ROOT/channel-public.pem ]]; then
+            cmp -s -- "$key" "$ROOT/channel-public.pem" || { err 'refusing to replace the installed trust key'; return 1; }
+        else
+            atomic_file "$ROOT/channel-public.pem" 0644 "$key" || return 1
+        fi
+    fi
+    [[ -f $ROOT/channel-public.pem && ! -L $ROOT/channel-public.pem ]] &&
+        timeout 5 openssl pkey -pubin -in "$ROOT/channel-public.pem" -noout </dev/null || { err 'specify --trust-key /path/to/trusted-public.pem'; return 1; }
+}
+# Fetch URL $3 into file $4 within byte limit $1 and time limit $2.
+fetch() {
+    local limit=$1 max_time=$2 url=$3 dst=$4 protocol=https
+    [[ $url != file:///* ]] || protocol='file'
+    timeout "$((max_time + 2))" curl -q -fsSL --max-redirs 4 --proto "=$protocol" --proto-redir "=$protocol" \
+        --connect-timeout 4 --max-time "$max_time" --max-filesize "$limit" -o "$dst" "$url" &&
+        [[ $(stat -c %s "$dst") -le $limit ]]
+}
+# Fetch and verify channel metadata in scratch directory $1.
+read_manifest() {
+    local dir=$1 manifest=$1/channel-stable.txt lines channel_base=$BASE/stable
+    # The latest-release redirect locates the manifest; it does not authorize it.
+    # Signature, target, digest and rollback checks below determine what can run.
+    if [[ $BASE == "$REPO" ]]; then channel_base=${REPO%/download}/latest/download; fi
+    fetch 512 7 "$channel_base/channel-stable.txt" "$manifest" &&
+        fetch 16384 7 "$channel_base/channel-stable.txt.sig" "$manifest.sig" || { err 'channel manifest unavailable'; return 1; }
+    # Authenticate the exact bytes before trusting any metadata.
+    timeout 5 openssl dgst -sha256 -verify "$ROOT/channel-public.pem" -signature "$manifest.sig" "$manifest" >/dev/null || { err 'invalid channel signature'; return 1; }
+    mapfile -t lines < "$manifest"
+    [[ ${#lines[@]} == 3 && ${lines[0]} == version=* && ${lines[1]} == "target=$TARGET" && ${lines[2]} =~ ^sha256=[0-9a-f]{64}$ ]] || { err 'invalid channel manifest format'; return 1; }
+    CANDIDATE=${lines[0]#version=}
+    DIGEST=${lines[2]#sha256=}
+    version_ok "$CANDIDATE" && printf 'version=%s\ntarget=%s\nsha256=%s\n' "$CANDIDATE" "$TARGET" "$DIGEST" | cmp -s -- "$manifest" - || { err 'noncanonical channel manifest'; return 1; }
+}
+# Verify and unpack the authenticated candidate in scratch directory $1.
+extract_artifact() {
+    local dir=$1 top archive list types duplicates
+    top=$(asset_name "$CANDIDATE") || return 1
+    archive=$dir/$top.tar.gz list=$dir/list types=$dir/types
+    fetch 67108864 25 "$BASE/$CANDIDATE/$top.tar.gz" "$archive" || { err 'release archive unavailable or too large'; return 1; }
+    printf '%s  %s\n' "$DIGEST" "$archive" | sha256sum --check --status || { err 'release archive SHA256 mismatch'; return 1; }
+    timeout 10 tar -tzf "$archive" --quoting-style=escape > "$list" &&
+        timeout 10 tar -tvzf "$archive" --quoting-style=escape > "$types" || return 1
+    # Only unique, printable, relative paths beneath the exact release root;
+    # tar may not create links, devices, sparse entries or special files.
+    awk -v top="$top" '
+        NR>512 || length>512 {exit 1}
+        { n=split($0,a,"/"); if (a[1]!=top) exit 1;
+          for (i=2;i<=n;i++) if ((a[i]!="" || i!=n) && (a[i]!~/^[a-zA-Z0-9_.-]+$/ || a[i]=="." || a[i]=="..")) exit 1 }
+        END {if (!NR) exit 1}
+    ' "$list" && awk 'substr($0,1,1)!~/^[-d]$/ {exit 1}' "$types" || { err 'unsafe release archive members'; return 1; }
+    duplicates=$(awk '{sub(/\/$/, ""); print}' "$list" | sort | uniq -d) && [[ -z $duplicates ]] || { err 'duplicate release archive members'; return 1; }
+    mkdir -- "$dir/unpacked" || return 1
+    (ulimit -f 65536; timeout 15 tar -xzf "$archive" -C "$dir/unpacked" --no-same-owner --no-same-permissions --delay-directory-restore) || return 1
+    stage_bundle "$dir/unpacked/$top" "$CANDIDATE"
+}

@@ -1,0 +1,17 @@
+[Unit]
+Description=Reconcile Tail Wake from durable storage
+RequiresMountsFor=/data/tail-wake
+Wants=network-online.target
+After=network-online.target tailscaled.service ubnt-dpkg-restore.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/data/tail-wake/manage.sh on-boot
+TimeoutStartSec=6min
+Restart=on-failure
+RestartSec=5min
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

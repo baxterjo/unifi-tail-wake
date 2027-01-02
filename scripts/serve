@@ -1,0 +1,67 @@
+#!/bin/bash
+set -euo pipefail
+# shellcheck source=scripts/lib
+source "${BASH_SOURCE[0]%/*}/lib"
+root_only
+[[ $# == 1 && ( $1 == prepare || $1 == start || $1 == remove ) ]] || { err 'internal Serve helper: expected prepare, start or remove'; exit 2; }
+[[ -d $STATE && -f $STATE/approved ]] || { err 'missing install state/tailnet policy approval'; exit 1; }
+exec 8> "$STATE/serve.lock"
+flock -w 8 8
+# Remove only the exact private mapping owned by this installation.
+if [[ $1 == remove ]]; then
+    frontend=$(recorded_frontend) || exit 1
+    [[ -n $frontend ]] || exit 0
+    port=${frontend##*:}
+    state=$(serve_state "$port")
+    case $state in
+        conflict) err "refusing teardown: ambiguous or foreign Serve/Funnel mapping on :$port"; exit 1 ;;
+        owned)
+            timeout 6 tailscale serve --https="$port" off </dev/null
+            [[ $(serve_state "$port") == absent ]] || { err 'cannot confirm Serve endpoint removal'; exit 1; } ;;
+    esac
+    rm -f -- "$STATE/serve-owner" "$STATE/serve-pending"
+    exit 0
+fi
+
+# Snapshot the operator config into the protected active file.
+snapshot_config() {
+    local tmp
+    [[ -f $ROOT/hosts.toml && ! -L $ROOT/hosts.toml ]] || { err 'unsafe hosts.toml'; return 1; }
+    tmp=$(mktemp "$ROOT/.active.XXXXXXXX") || return 1
+    if ! { cp -- "$ROOT/hosts.toml" "$tmp" && chown "root:$IDENT" "$tmp" &&
+        chmod 0640 "$tmp" && mv -fT -- "$tmp" "$ROOT/active-hosts.toml"; }; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
+
+# Use one immutable config snapshot for both startup phases.
+if [[ $1 == prepare ]]; then
+    sockets=$(listener_port 8787)
+    [[ -z $sockets ]] || { err 'kernel listener already on :8787'; exit 1; }
+    snapshot_config
+fi
+port=$(config_serve_port "$ROOT/current/tail-wake" "$ROOT/active-hosts.toml")
+
+# Check every frontend before permitting the backend to listen.
+dns=$(wait_for 5 tailscale_domain) || { err 'Tailscale not ready: check login, MagicDNS and tailnet HTTPS'; exit 1; }
+state=$(serve_state "$port" "$dns") || { err 'unreadable Serve/Funnel state'; exit 1; }
+case $state in
+    owned) ;;
+    absent)
+        sockets=$(listener_port "$port")
+        [[ -z $sockets ]] || { err "kernel listener already on :$port"; exit 1; } ;;
+    *) err 'refusing conflicting Serve/Funnel configuration'; exit 1 ;;
+esac
+if [[ $1 == prepare ]]; then exit 0; fi
+
+# Journal a successful creation before verifying the exact mapping.
+if ! wait_for 4 health || ! loopback_only; then
+    err 'listener is not loopback-only and ready on :8787'; exit 1
+fi
+if [[ $state == absent ]]; then
+    timeout 6 tailscale serve --bg --https="$port" "$PROXY" </dev/null
+    write_state "$STATE/serve-pending" "$dns:$port"
+    [[ $(serve_state "$port" "$dns") == owned ]] || { err 'cannot confirm exact private Serve mapping'; exit 1; }
+fi
+if [[ -f $STATE/serve-pending ]]; then mv -fT -- "$STATE/serve-pending" "$STATE/serve-owner"; fi

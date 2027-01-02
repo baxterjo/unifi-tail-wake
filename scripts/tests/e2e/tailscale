@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Emulate only the local Serve CLI; no tailnet or TLS is involved.
+state=/var/lib/tail-wake-e2e/serve.json
+host=ucg.test.ts.net:9443
+if [[ $# == 2 && $1 == status && $2 == --json ]]; then
+    printf '%s\n' '{"BackendState":"Running","Self":{"DNSName":"ucg.test.ts.net.","Online":true},"CurrentTailnet":{"MagicDNSEnabled":true},"CertDomains":["ucg.test.ts.net"]}'
+    exit
+fi
+if [[ $# == 3 && $1 == serve && $2 == status && $3 == --json ]]; then
+    exec head -c 65536 "$state"
+fi
+
+# Update the fixture atomically without disturbing its unrelated endpoint.
+next=$(mktemp "${state%/*}/.serve.XXXXXXXX")
+trap 'rm -f -- "$next"' EXIT
+case "$*" in
+    'serve --bg --https=9443 http://127.0.0.1:8787')
+        jq --arg host "$host" \
+            '.TCP["9443"]={HTTPS:true} | .Web[$host]={Handlers:{"/":{Proxy:"http://127.0.0.1:8787"}}}' \
+            "$state" > "$next" ;;
+    'serve --https=9443 off')
+        jq --arg host "$host" 'del(.TCP["9443"], .Web[$host])' "$state" > "$next" ;;
+    *) printf 'unexpected Tailscale command: %s\n' "$*" >&2; exit 1 ;;
+esac
+mv -- "$next" "$state"

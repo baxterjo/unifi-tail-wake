@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "${BASH_SOURCE[0]%/*}/.." && pwd)
+rust_image=${RUST_IMAGE:-rust:1.95.0-bookworm}
+test_image=${TEST_IMAGE:-debian:12-slim}
+[[ $# -le 1 ]] || { echo 'usage: ci/e2e [CI-release.tar.gz]' >&2; exit 2; }
+work=$(mktemp -d)
+name=tail-wake-e2e-$$-$RANDOM
+network=$name-lan
+container_id=''
+network_id=''
+
+# Retain diagnostics on failure, then remove disposable resources.
+cleanup() {
+    local result=$?
+    if [[ -n $container_id ]]; then
+        if (( result )); then
+            docker logs --tail 120 "$container_id" >&2 || :
+            docker exec "$container_id" journalctl -b --no-pager -n 120 \
+                -u tail-wake.service -u tail-wake-repair.service -u tail-wake-repair.timer >&2 || :
+        fi
+        docker rm -f "$container_id" >/dev/null || :
+    fi
+    if [[ -n $network_id ]]; then docker network rm "$network_id" >/dev/null || :; fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+
+# Build both releases before giving systemd a disposable container.
+mkdir "$work/releases"
+if [[ $# == 1 ]]; then cp -- "$1" "$work/releases/"; fi
+docker run --rm --platform linux/arm64 -v "$repo:/repo:ro" -v "$work/releases:/out" \
+    "$rust_image" bash /repo/ci/e2e-build
+docker build --platform linux/arm64 --build-arg TEST_IMAGE="$test_image" \
+    -f "$repo/ci/Dockerfile.e2e" -t tail-wake-e2e:arm64 "$work"
+
+# Use a private cgroup namespace and an isolated bridge with no published ports.
+network_id=$(docker network create --internal "$network")
+container_id=$(docker run -d --platform linux/arm64 --name "$name" --privileged \
+    --cgroupns=private --network "$network_id" --tmpfs /run --tmpfs /run/lock \
+    tail-wake-e2e:arm64)
+# Wait for the container's real systemd after each restart.
+boot_ready() {
+    local attempt
+    for attempt in {1..20}; do
+        if docker exec "$container_id" systemctl is-active --quiet multi-user.target 2>/dev/null; then return; fi
+        sleep 1
+    done
+    echo 'systemd did not finish booting' >&2; return 1
+}
+
+# Run a named lifecycle phase inside the gateway container.
+phase() {
+    printf '\n--- %s ---\n' "$1"
+    docker exec "$container_id" bash /opt/tail-wake-e2e/scenario "$1"
+}
+boot_ready
+docker exec "$container_id" mkdir -p /opt/tail-wake-e2e
+docker cp "$repo/scripts/tests/e2e/." "$container_id:/opt/tail-wake-e2e/"
+docker cp "$work/releases" "$container_id:/opt/tail-wake-e2e/"
+phase install
+phase config-repair
+phase publish-upgrade
+docker restart --time 10 "$container_id" >/dev/null
+boot_ready
+phase updated
+phase delete-main
+docker restart --time 10 "$container_id" >/dev/null
+boot_ready
+phase recovered
+phase delete-both
+docker restart --time 10 "$container_id" >/dev/null
+boot_ready
+phase manual-repair
+phase rollback-and-remove
+printf '%s\n' 'Linux ARM64/systemd end-to-end test passed.'

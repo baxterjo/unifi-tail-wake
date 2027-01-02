@@ -1,0 +1,5 @@
+ARG TEST_IMAGE
+FROM ${TEST_IMAGE}
+RUN apt-get update -qq \
+ && apt-get install -y --no-install-recommends bash ca-certificates curl iproute2 jq openssl passwd util-linux \
+ && rm -rf /var/lib/apt/lists/*
