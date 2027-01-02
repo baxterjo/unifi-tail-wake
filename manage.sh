@@ -4,9 +4,12 @@ set -euo pipefail
 # The bundle and durable copy use different helper directories.
 HERE=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 helpers=$HERE/scripts
-if [[ $HERE == /data/tail-wake ]]; then helpers=$HERE/bootstrap; fi
+installer=$HERE/install.sh
+if [[ $HERE == /data/tail-wake ]]; then helpers=$HERE/bootstrap; installer=$helpers/install.sh; fi
 # shellcheck source=scripts/lib
 source "$helpers/lib"
+# shellcheck source=install.sh
+source "$installer"
 # shellcheck source=scripts/releases
 source "$helpers/releases"
 TXN=$STATE/transaction
@@ -144,6 +147,7 @@ bootstrap() {
         if [[ $refresh == yes ]]; then
             atomic_file "$BOOT/serve" 0700 "$src/scripts/serve" &&
                 atomic_file "$BOOT/lib" 0600 "$src/scripts/lib" &&
+                atomic_file "$BOOT/install.sh" 0600 "$src/install.sh" &&
                 atomic_file "$BOOT/releases" 0600 "$src/scripts/releases" &&
                 atomic_file "$BOOT/$REPAIR" 0600 "$src/packaging/systemd/$REPAIR" &&
                 atomic_file "$BOOT/$TIMER" 0600 "$src/packaging/systemd/$TIMER" || return 1
@@ -152,7 +156,7 @@ bootstrap() {
         [[ ! -e $BOOT && ! -L $BOOT ]] || return 1
         tmp=$(mktemp -d "$ROOT/.bootstrap.XXXXXXXX") || return 1
         if ! { install -m 0700 "$src/scripts/serve" "$tmp" &&
-            install -m 0600 "$src/scripts/lib" "$src/scripts/releases" \
+            install -m 0600 "$src/install.sh" "$src/scripts/lib" "$src/scripts/releases" \
                 "$src/packaging/systemd/$REPAIR" "$src/packaging/systemd/$TIMER" "$tmp" &&
             mv -T -- "$tmp" "$BOOT"; }; then rm -rf -- "$tmp"; return 1; fi
     fi
@@ -331,7 +335,7 @@ run_channel() {
         read -r BASE < "$STATE/test-release-base" && [[ $BASE =~ ^file:///[A-Za-z0-9_./-]+$ ]] || return 1
     fi
     WORK=$(mktemp -d "$STATE/.fetch.XXXXXXXX") || return 1
-    read_manifest "$WORK" || return 1
+    read_manifest "$WORK" "$ROOT/channel-public.pem" || return 1
     # Refuse older versions and changed digests for known versions.
     if [[ -f $STATE/highest ]]; then
         read -r highest prior_hash < "$STATE/highest" && version_ok "$highest" && [[ $prior_hash =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -346,7 +350,8 @@ run_channel() {
     if [[ $failed == "$CANDIDATE" ]]; then err "$failed is blocked after a failed attempt; use --clear-failed to retry"; return 1; fi
     # Record before fetching/activation so interrupted or failed candidates do not loop at boot.
     recorded=$CANDIDATE
-    write_state "$STATE/failed" "$recorded" && extract_artifact "$WORK" && activate "$recorded" channel:stable || return 1
+    write_state "$STATE/failed" "$recorded" && unpack_artifact "$WORK" &&
+        stage_bundle "$WORK/unpacked/$(asset_name "$recorded")" "$recorded" && activate "$recorded" channel:stable || return 1
     rm -f -- "$STATE/failed"
 }
 

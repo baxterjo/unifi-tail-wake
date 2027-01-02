@@ -4,6 +4,13 @@ Wake a sleeping PC from anywhere on your Tailscale network.
 Tail Wake runs on a UniFi Cloud Gateway Fiber and sends the magic packet directly onto the PC’s LAN.
 The PC doesn’t need Tailscale, and you don’t need to expose an Internet port or keep gateway SSH enabled for everyday use.
 
+```mermaid
+flowchart LR
+    Client[Authorized tailnet device] -->|HTTPS POST /v1/wake/alias| Serve[Tailscale Serve on the gateway]
+    Serve -->|Loopback HTTP| Wake[Tail Wake checks the request and allowlist]
+    Wake -->|LAN broadcast: Wake-on-LAN packet| PC[Target PC]
+```
+
 ## Before you install
 
 - Enable Wake-on-LAN on each target PC and test it from the same LAN first.
@@ -57,7 +64,33 @@ Don’t enable Funnel for the wake endpoint.
 
 ## Install on the gateway
 
-1. On your admin computer, download a published ARM64 release and verify its provenance and checksum. `gh` runs on this computer, not on the gateway.
+Copy [`examples/hosts.toml`](examples/hosts.toml) to `/root/hosts.toml` and set each host’s alias, MAC, subnet, and broadcast address
+(e.g. `192.168.4.255` for `192.168.4.0/24`).
+Set `serve_port` before any `[[hosts]]` section if you need a port other than `8443`; match it in your tailnet grant.
+Leave `allowed_users` unset to allow any approved tailnet caller, or list the Tailscale logins allowed to wake that host.
+Tagged callers don’t have a user identity.
+
+### Download and follow stable
+
+Run as root in Bash on the gateway:
+
+```bash
+set -o pipefail
+curl -q -fsS --proto '=https' https://raw.githubusercontent.com/baxterjo/unifi-tail-wake/main/install.sh |
+  bash -s -- --confirm-tailnet-policy
+```
+
+The [bootstrap from `main`](https://github.com/baxterjo/unifi-tail-wake/blob/main/install.sh) uses the maintainer’s embedded public key to verify the stable manifest and archive.
+It reuses any existing Tail Wake config and enrolled key.
+
+To inspect or verify the bootstrap first, save the script and compare it with a trusted checkout or maintainer-supplied SHA-256 digest.
+Then run `bash install.sh --download --confirm-tailnet-policy`.
+Use `--config FILE` for a different config path or `--trust-key PUBLIC.pem` to supply your own trusted copy of the signing key.
+The maintainer’s [public key](https://github.com/baxterjo/unifi-tail-wake/blob/main/keys/channel-public.pem) has DER SHA-256 fingerprint `7bcbefdfcf5aa03e2a13b6207dfe5c3f6bd51322498d1742f9e57ff8c453f3d7`.
+
+### Manual fallback (including pinned installs)
+
+1. On your admin computer, download a published ARM64 release and verify its provenance and checksum.
 
    ```sh
    version=v0.1.0 # replace with a published version
@@ -71,28 +104,21 @@ Don’t enable Funnel for the wake endpoint.
    ```
 
 2. Transfer the archive and checksum to the gateway, recheck with `sha256sum -c SHA256SUMS`, and unpack it.
-   Enter the extracted directory without renaming it.
-   Copy [`examples/hosts.toml`](examples/hosts.toml) and set each host’s alias, MAC, subnet, and broadcast address.
-   Set `serve_port` at the top of the file, before any `[[hosts]]` section. For example, use `serve_port = 9443` if `8443` is taken.
-   For example, the broadcast for `192.168.4.0/24` is `192.168.4.255`.
-   Leave `allowed_users` unset to let any approved tailnet device wake that host, or set it to restrict that host to named Tailscale users.
-   Tagged devices don’t carry a user identity and can’t wake a user-restricted host.
-
-3. On the gateway, set `version` to the verified release and run one of these commands as root:
+   Enter the extracted directory without renaming it, set `version` to the verified tag, and run as root:
 
    ```sh
-   # Pin the verified version (recommended for a first install).
-   ./install.sh --version "$version" --config /path/to/hosts.toml --confirm-tailnet-policy
+   # Pin the verified version; maintenance stays offline.
+   ./install.sh --version "$version" --config /root/hosts.toml --confirm-tailnet-policy
 
-   # Or opt into signed stable updates with a separately trusted public key.
-   ./install.sh --channel stable --config /path/to/hosts.toml \
-     --trust-key /path/to/channel-public.pem --confirm-tailnet-policy
+   # Or enroll the separately verified key for stable updates.
+   ./install.sh --channel stable --config /root/hosts.toml \
+     --trust-key /root/channel-public.pem --confirm-tailnet-policy
    ```
 
    From a source checkout, you can pass `--bundle /path/to/verified-release` to the same `install.sh` instead.
 
-4. Check `systemctl status tail-wake.service` and `tailscale serve status`.
-   The service sets up the private Serve endpoint automatically.
+After either install, check `systemctl status tail-wake.service` and `tailscale serve status`.
+The service sets up the private Serve endpoint automatically.
 
 ## Wake a host
 
